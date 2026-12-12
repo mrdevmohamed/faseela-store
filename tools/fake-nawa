@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""fake-nawa — a shim emulating the nawa machine API (`--json`, schema 1).
+
+For Faseela Store screenshots and UI development without a real nawa
+install: point the store at it with
+
+    FASEELA_STORE_NAWA_BIN=$PWD/tools/fake-nawa FASEELA_STORE_PKEXEC=0
+
+All data below is invented-but-plausible (package names/versions/sizes,
+Arabic summaries, groups). Nothing is installed or removed; state never
+changes between invocations, so screenshots are reproducible.
+
+Contract mirrored from nawa's docs/machine-api.md:
+  * exactly one JSON document on stdout, carrying "schema": 1 and
+    "command"; progress lines ("[n/total] ...") go to stderr;
+  * failures print {"schema":1,"error":{"message":...,"causes":[...]}}
+    on stderr and exit 1;
+  * a search/query with no match prints its (empty) document, exits 1;
+  * sizes are bytes.
+Deliberate leniency vs real nawa: mutations do not require --yes, and
+unknown flags are ignored.
+"""
+
+import fnmatch
+import hashlib
+import json
+import sys
+import time
+
+REPOSITORY = "https://packages.faseela.org/stable-v5"
+ARCH = "x86_64"
+MB = 1024 * 1024
+
+# name, version, rel, summary, license, category,
+# download MiB, installed MiB, installed "version-rel" or None,
+# run deps, source URL
+PACKAGES = [
+    ("firefox", "145.0", 1, "متصفح ويب سريع وآمن من موزيلا", ["MPL-2.0"],
+     "internet", 78, 262, "144.0.2-1",
+     ["gtk3", "nss", "alsa-lib"], "https://www.mozilla.org/firefox/"),
+    ("telegram-desktop", "6.2.3", 1, "عميل تيليجرام الرسمي لسطح المكتب",
+     ["GPL-3.0-only"], "internet", 46, 148, "6.2.3-1",
+     ["qt6-base", "ffmpeg"], "https://desktop.telegram.org/"),
+    ("vlc", "3.0.21", 2, "مشغّل وسائط يدعم كل الصيغ تقريبًا",
+     ["GPL-2.0-or-later"], "multimedia", 32, 118, "3.0.20-1",
+     ["ffmpeg", "qt6-base", "alsa-lib"], "https://www.videolan.org/vlc/"),
+    ("mpv", "0.40.0", 1, "مشغّل فيديو خفيف وقوي من سطر الأوامر",
+     ["GPL-2.0-or-later"], "multimedia", 4, 18, "0.40.0-1",
+     ["ffmpeg", "libplacebo"], "https://mpv.io/"),
+    ("obs-studio", "32.0.0", 1, "تسجيل وبث مباشر للشاشة والصوت",
+     ["GPL-2.0-or-later"], "multimedia", 96, 310, None,
+     ["ffmpeg", "qt6-base"], "https://obsproject.com/"),
+    ("audacity", "3.7.5", 1, "محرر صوت متعدد المسارات للتسجيل والمونتاج",
+     ["GPL-3.0-only"], "multimedia", 38, 132, None,
+     ["wxwidgets", "ffmpeg"], "https://www.audacityteam.org/"),
+    ("gimp", "3.0.4", 1, "برنامج تحرير الصور الاحترافي",
+     ["GPL-3.0-or-later"], "graphics", 88, 356, None,
+     ["gtk3", "babl", "gegl"], "https://www.gimp.org/"),
+    ("krita", "5.2.13", 1, "استوديو رسم رقمي للفنانين",
+     ["GPL-3.0-only"], "graphics", 124, 428, None,
+     ["qt6-base", "ffmpeg"], "https://krita.org/"),
+    ("inkscape", "1.4.2", 1, "محرر رسوم متجهية SVG",
+     ["GPL-2.0-or-later"], "graphics", 52, 214, None,
+     ["gtkmm3", "poppler"], "https://inkscape.org/"),
+    ("blender", "4.5.2", 1, "نمذجة ورسوم متحركة ثلاثية الأبعاد",
+     ["GPL-3.0-or-later"], "graphics", 342, 1180, None,
+     ["ffmpeg", "openimageio"], "https://www.blender.org/"),
+    ("libreoffice", "25.8.2", 1, "حزمة مكتبية كاملة: كتابة وجداول وعروض",
+     ["MPL-2.0"], "office", 286, 964, None,
+     ["gtk3", "cups", "poppler"], "https://www.libreoffice.org/"),
+    ("code-oss", "1.106.0", 1, "محرر أكواد خفيف وقابل للتوسعة",
+     ["MIT"], "development", 118, 402, None,
+     ["gtk3", "nss"], "https://code.visualstudio.com/"),
+    ("steam", "1.0.0.85", 1, "منصة ألعاب ستيم الرسمية",
+     ["LicenseRef-Steam"], "games", 6, 28, None,
+     ["curl", "lib32-glibc"], "https://store.steampowered.com/"),
+    ("htop", "3.4.1", 1, "مراقب عمليات تفاعلي في الطرفية",
+     ["GPL-2.0-only"], "system", 0.3, 1.2, "3.3.0-1",
+     ["ncurses"], "https://htop.dev/"),
+    ("neofetch", "7.1.0", 1, "عرض معلومات النظام مع شعار التوزيعة",
+     ["MIT"], "system", 0.1, 0.4, "7.1.0-1",
+     ["bash"], "https://github.com/dylanaraps/neofetch"),
+]
+
+# id, name (Arabic display name), description, installed,
+# mandatory, default, optional
+GROUPS = [
+    ("internet", "الإنترنت", "متصفحات وتطبيقات تواصل", True,
+     ["firefox"], ["telegram-desktop"], []),
+    ("multimedia", "الوسائط", "تشغيل وتحرير الصوت والفيديو", False,
+     ["vlc"], ["mpv", "audacity"], ["obs-studio"]),
+    ("graphics", "الرسوميات", "تحرير الصور والرسم والتصميم", False,
+     [], ["gimp", "inkscape"], ["krita", "blender"]),
+    ("office", "المكتب", "مستندات وجداول وعروض تقديمية", False,
+     ["libreoffice"], [], []),
+    ("development", "التطوير", "محررات وأدوات للمطورين", False,
+     [], ["code-oss"], ["htop"]),
+    ("games", "الألعاب", "منصات وألعاب", False,
+     [], ["steam"], []),
+    ("system", "النظام", "أدوات مراقبة وإدارة النظام", True,
+     ["htop"], ["neofetch"], []),
+]
+
+REASONS = {"mpv": "dependency"}  # everything else installed is "explicit"
+INSTALL_DATES = {  # fixed epochs: reproducible screenshots
+    "firefox": 1763596800, "telegram-desktop": 1763683200,
+    "vlc": 1763769600, "mpv": 1763769600,
+    "htop": 1763856000, "neofetch": 1763942400,
+}
+
+
+def pkg_dict(row):
+    (name, version, rel, summary, license_, category,
+     dl_mib, inst_mib, installed, run_deps, source) = row
+    return {
+        "name": name, "version": version, "rel": rel, "summary": summary,
+        "license": license_, "category": category,
+        "download_size": int(dl_mib * MB),
+        "installed_size": int(inst_mib * MB),
+        "installed_version": installed, "run_deps": run_deps,
+        "source": source,
+    }
+
+
+PKGS = {row[0]: pkg_dict(row) for row in PACKAGES}
+
+
+def sha256_of(pkg):
+    seed = f"{pkg['name']}-{pkg['version']}-{pkg['rel']}".encode()
+    return hashlib.sha256(seed).hexdigest()
+
+
+def emit(doc):
+    sys.stdout.write(json.dumps(doc, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def fail(message, causes):
+    sys.stderr.write(json.dumps(
+        {"schema": 1, "error": {"message": message, "causes": causes}},
+        ensure_ascii=False) + "\n")
+    return 1
+
+
+def unknown(message, name):
+    return fail(message, [f"package '{name}' not found in repository"])
+
+
+def search_result(pkg):
+    return {
+        "name": pkg["name"], "version": pkg["version"], "rel": pkg["rel"],
+        "arch": ARCH, "summary": pkg["summary"], "license": pkg["license"],
+        "category": pkg["category"],
+        "installed": pkg["installed_version"] is not None,
+        "installed_version": pkg["installed_version"],
+    }
+
+
+def cmd_search(term, glob):
+    if not term:
+        return fail("search", ["no search term given"])
+    needle = term.lower()
+    hits = []
+    for pkg in PKGS.values():
+        haystacks = (pkg["name"], pkg["summary"], pkg["category"])
+        if glob:
+            matched = any(fnmatch.fnmatch(h.lower(), needle)
+                          for h in haystacks)
+        else:
+            matched = any(needle in h.lower() for h in haystacks)
+        if matched:
+            hits.append(search_result(pkg))
+    hits.sort(key=lambda r: r["name"])
+    emit({"schema": 1, "command": "search", "term": term, "results": hits})
+    return 0 if hits else 1
+
+
+def cmd_info(name):
+    pkg = PKGS.get(name)
+    if pkg is None:
+        return unknown(f"info {name}", name)
+    detail = None
+    if pkg["installed_version"] is not None:
+        version, _, rel = pkg["installed_version"].rpartition("-")
+        detail = {
+            "version": version, "rel": int(rel), "arch": ARCH,
+            "reason": REASONS.get(name, "explicit"),
+            "install_date": INSTALL_DATES.get(name, 1763596800),
+            "size": pkg["installed_size"],
+            "files": max(3, pkg["installed_size"] // (64 * 1024)),
+            "run_deps": pkg["run_deps"],
+        }
+    package = search_result(pkg)
+    package.update({
+        "recipe_path": f"recipes/{pkg['category']}/{name}/recipe.toml",
+        "source": pkg["source"],
+        "source_sha256_pinned": True,
+        "depends": {"build": [], "run": pkg["run_deps"], "check": []},
+        "sandbox": {"network": False, "sysfs": False},
+        "installed_detail": detail,
+    })
+    emit({"schema": 1, "command": "info", "package": package})
+    return 0
+
+
+def cmd_query(pattern, reason_filter):
+    rows = []
+    for pkg in PKGS.values():
+        if pkg["installed_version"] is None:
+            continue
+        reason = REASONS.get(pkg["name"], "explicit")
+        if reason_filter and reason != reason_filter:
+            continue
+        if pattern and pattern.lower() not in pkg["name"].lower():
+            continue
+        version, _, rel = pkg["installed_version"].rpartition("-")
+        rows.append({
+            "name": pkg["name"], "version": version, "rel": int(rel),
+            "arch": ARCH, "reason": reason,
+            "install_date": INSTALL_DATES.get(pkg["name"], 1763596800),
+            "size": pkg["installed_size"], "run_deps": pkg["run_deps"],
+        })
+    rows.sort(key=lambda r: r["name"])
+    emit({"schema": 1, "command": "query", "packages": rows})
+    return 0 if rows or not pattern else 1
+
+
+def outdated_rows():
+    rows = []
+    for pkg in PKGS.values():
+        installed = pkg["installed_version"]
+        if installed is None:
+            continue
+        if installed == f"{pkg['version']}-{pkg['rel']}":
+            continue
+        version, _, rel = installed.rpartition("-")
+        rows.append({
+            "name": pkg["name"],
+            "installed": {"version": version, "rel": int(rel)},
+            "available": {"version": pkg["version"], "rel": pkg["rel"]},
+        })
+    rows.sort(key=lambda r: r["name"])
+    return rows
+
+
+def cmd_outdated(source):
+    emit({"schema": 1, "command": "outdated", "source": source,
+          "updates": outdated_rows()})
+    return 0
+
+
+def cmd_group_list(available):
+    if available:
+        groups = [{
+            "id": gid, "name": name, "description": description,
+            "installed": installed, "mandatory": mandatory,
+            "default": default, "optional": optional,
+        } for gid, name, description, installed, mandatory, default,
+            optional in GROUPS]
+    else:
+        groups = [{
+            "id": gid, "installed": True,
+            "installed_at": 1763596800, "source_repository": REPOSITORY,
+            "packages": mandatory + default,
+        } for gid, _n, _d, installed, mandatory, default, _o in GROUPS
+            if installed]
+    emit({"schema": 1, "command": "group list", "groups": groups})
+    return 0
+
+
+def progress(verb, names):
+    total = len(names)
+    for i, name in enumerate(names, 1):
+        print(f"[{i}/{total}] {verb} {name}", file=sys.stderr, flush=True)
+        time.sleep(0.35)
+    if total:
+        print(f"done: {total} package(s)", file=sys.stderr, flush=True)
+
+
+def plan_doc(dry_run, pkgs):
+    rows = [{
+        "name": p["name"], "version": p["version"], "rel": p["rel"],
+        "source": "repo", "download_size": p["download_size"],
+        "installed_size": p["installed_size"], "sha256": sha256_of(p),
+        "reason": "explicit",
+    } for p in pkgs]
+    return {
+        "schema": 1, "command": "plan", "dry_run": dry_run,
+        "repository": REPOSITORY, "packages": rows,
+        "totals": {
+            "download_size": sum(r["download_size"] for r in rows),
+            "installed_size": sum(r["installed_size"] for r in rows),
+            "unknown_installed_size": 0,
+        },
+    }
+
+
+def cmd_install(names, dry_run):
+    if not names:
+        return fail("install", ["no package names given"])
+    for name in names:
+        if name not in PKGS:
+            return unknown(f"install {name}", name)
+    # Already-installed-and-current packages drop out of the plan,
+    # like real nawa; an outdated installed package is upgraded.
+    todo = [PKGS[n] for n in names
+            if PKGS[n]["installed_version"]
+            != f"{PKGS[n]['version']}-{PKGS[n]['rel']}"]
+    emit(plan_doc(dry_run, todo))
+    if not dry_run:
+        progress("installing", [p["name"] for p in todo])
+    return 0
+
+
+def cmd_remove(names, dry_run):
+    if not names:
+        return fail("remove", ["no package names given"])
+    rows = []
+    for name in names:
+        pkg = PKGS.get(name)
+        if pkg is None:
+            return unknown(f"remove {name}", name)
+        if pkg["installed_version"] is None:
+            return fail(f"remove {name}",
+                        [f"package '{name}' is not installed"])
+        version, _, rel = pkg["installed_version"].rpartition("-")
+        dependents = [p["name"] for p in PKGS.values()
+                      if p["installed_version"] is not None
+                      and p["name"] not in names
+                      and name in p["run_deps"]]
+        rows.append({
+            "name": name, "version": version, "rel": int(rel),
+            "size": pkg["installed_size"],
+            "files": max(3, pkg["installed_size"] // (64 * 1024)),
+            "dependents": dependents,
+        })
+    emit({"schema": 1, "command": "remove", "dry_run": dry_run,
+          "packages": rows})
+    if not dry_run:
+        progress("removing", names)
+    return 0
+
+
+def cmd_upgrade(names, dry_run):
+    if names:
+        for name in names:
+            pkg = PKGS.get(name)
+            if pkg is None:
+                return unknown(f"upgrade {name}", name)
+            if pkg["installed_version"] is None:
+                return fail(f"upgrade {name}",
+                            [f"package '{name}' is not installed"])
+        wanted = set(names)
+        updates = [u for u in outdated_rows() if u["name"] in wanted]
+    else:
+        updates = outdated_rows()
+    rows = []
+    for update in updates:
+        pkg = PKGS[update["name"]]
+        rows.append({
+            "name": pkg["name"], "action": "upgrade",
+            "installed": update["installed"],
+            "available": {
+                "version": pkg["version"], "rel": pkg["rel"], "arch": ARCH,
+                "size": pkg["download_size"],
+                "installed_size": pkg["installed_size"],
+                "sha256": sha256_of(pkg),
+                "file": f"{pkg['name']}-{pkg['version']}-{pkg['rel']}"
+                        f".{ARCH}.nawa",
+            },
+        })
+    emit({"schema": 1, "command": "upgrade", "dry_run": dry_run,
+          "packages": rows, "removals": [], "blocked": False, "notes": []})
+    if not dry_run:
+        progress("upgrading", [r["name"] for r in rows])
+    return 0
+
+
+def parse(argv):
+    """Split argv into (positional words, flags dict). Flags may appear
+    anywhere, as the store passes them in nawa's documented order."""
+    positional, flags = [], {"dry_run": False, "available": False,
+                             "glob": False, "from": "recipes",
+                             "reason": None}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dry-run":
+            flags["dry_run"] = True
+        elif arg == "--available":
+            flags["available"] = True
+        elif arg == "--glob":
+            flags["glob"] = True
+        elif arg == "--from" and i + 1 < len(argv):
+            i += 1
+            flags["from"] = argv[i]
+        elif arg.startswith("--from="):
+            flags["from"] = arg.split("=", 1)[1]
+        elif arg in ("-e", "--explicit"):
+            flags["reason"] = "explicit"
+        elif arg in ("-d", "--dependency"):
+            flags["reason"] = "dependency"
+        elif arg.startswith("-"):
+            pass  # --json, --yes, --from-repo, --force, ...: accepted, no-op
+        else:
+            positional.append(arg)
+        i += 1
+    return positional, flags
+
+
+def main(argv):
+    positional, flags = parse(argv)
+    if not positional:
+        return fail("nawa", ["no command given (fake-nawa shim)"])
+    command, rest = positional[0], positional[1:]
+
+    if command == "search":
+        return cmd_search(rest[0] if rest else "", flags["glob"])
+    if command == "info":
+        if not rest:
+            return fail("info", ["no package name given"])
+        return cmd_info(rest[0])
+    if command == "query":
+        return cmd_query(rest[0] if rest else None, flags["reason"])
+    if command == "outdated":
+        return cmd_outdated(flags["from"])
+    if command == "group":
+        if rest[:1] == ["list"]:
+            return cmd_group_list(flags["available"])
+        return fail("group", [f"unsupported group command: {' '.join(rest)}"])
+    if command == "install":
+        return cmd_install(rest, flags["dry_run"])
+    if command == "remove":
+        return cmd_remove(rest, flags["dry_run"])
+    if command in ("upgrade", "update"):
+        return cmd_upgrade(rest, flags["dry_run"])
+    return fail(command, [f"unknown command '{command}' (fake-nawa shim)"])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

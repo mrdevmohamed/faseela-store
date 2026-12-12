@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=متجر فسيلة
+Name[en]=Faseela Store
+GenericName=مدير حزم
+GenericName[en]=Package Manager
+Comment=تصفّح وثبّت وحدّث برامج فسيلة
+Comment[en]=Browse, install and update Faseela software
+Exec=faseela-store
+Icon=org.faseela.Store
+Terminal=false
+Categories=System;PackageManager;
+Keywords=store;software;packages;install;update;متجر;برامج;حزم;تحديث;
+StartupWMClass=faseela-store
