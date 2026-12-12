@@ -3267,7 +3267,14 @@ mod layout_tests {
         assert!(shown.contains("install curl"), "{shown}");
         assert!(shown.contains("التفاصيل:"), "{shown}");
         assert!(shown.contains("disk full"), "{shown}");
-        for raw in ["{", "}", "\"schema\"", "\"error\"", "\"causes\"", "\"message\""] {
+        for raw in [
+            "{",
+            "}",
+            "\"schema\"",
+            "\"error\"",
+            "\"causes\"",
+            "\"message\"",
+        ] {
             assert!(!shown.contains(raw), "raw JSON {raw} leaked: {shown}");
         }
 

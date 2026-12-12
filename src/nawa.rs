@@ -214,7 +214,11 @@ impl Client {
         if out.status.success() {
             parse_groups(&out.stdout)
         } else {
-            Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
@@ -230,7 +234,11 @@ impl Client {
         {
             return Ok(results);
         }
-        Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+        Err(parse_error(
+            &out.stderr,
+            Some(&out.stdout),
+            out.status.code(),
+        ))
     }
 
     /// Package details: `info NAME --json`.
@@ -239,7 +247,11 @@ impl Client {
         if out.status.success() {
             parse_info(&out.stdout)
         } else {
-            Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
@@ -249,7 +261,11 @@ impl Client {
         if out.status.success() {
             parse_installed(&out.stdout)
         } else {
-            Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
@@ -259,7 +275,11 @@ impl Client {
         if out.status.success() {
             parse_outdated(&out.stdout)
         } else {
-            Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
@@ -282,7 +302,11 @@ impl Client {
         {
             return Ok(plan);
         }
-        Err(parse_error(&out.stderr, Some(&out.stdout), out.status.code()))
+        Err(parse_error(
+            &out.stderr,
+            Some(&out.stdout),
+            out.status.code(),
+        ))
     }
 
     /// Apply `action` to `names` (empty = everything, for
@@ -346,11 +370,9 @@ impl Client {
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|err| {
-                NawaError::new(format!("failed to wait for {}: {err}", program.display()))
-            })?;
+        let status = child.wait().map_err(|err| {
+            NawaError::new(format!("failed to wait for {}: {err}", program.display()))
+        })?;
         let stdout = stdout_thread.join().unwrap_or_default();
 
         if status.success() {
@@ -377,7 +399,9 @@ impl Client {
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .output()
-            .map_err(|err| NawaError::new(format!("failed to run {}: {err}", self.bin.display())))?;
+            .map_err(|err| {
+                NawaError::new(format!("failed to run {}: {err}", self.bin.display()))
+            })?;
         Ok(Captured {
             status: output.status,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1270,7 +1294,9 @@ mod tests {
         assert!(is_json_doc_line(
             "{\"error\":{\"causes\":[],\"message\":\"x\"},\"schema\":1}"
         ));
-        assert!(!is_json_doc_line("nawa: [1/2] fetching curl-8.10-1 from the repository"));
+        assert!(!is_json_doc_line(
+            "nawa: [1/2] fetching curl-8.10-1 from the repository"
+        ));
     }
 
     #[test]
@@ -1312,7 +1338,8 @@ mod tests {
 
     #[test]
     fn error_doc_with_only_causes_promotes_first_cause() {
-        let stderr = r##"{"error":{"causes":["disk full","while writing /usr"],"message":""},"schema":1}"##;
+        let stderr =
+            r##"{"error":{"causes":["disk full","while writing /usr"],"message":""},"schema":1}"##;
         let error = parse_error(stderr, None, Some(1));
         assert_eq!(error.message(), "disk full");
         assert_eq!(error.causes(), ["while writing /usr"]);
@@ -1345,7 +1372,10 @@ mod tests {
             None,
             Some(2),
         );
-        assert_eq!(error.message(), "error: unexpected argument '--bogus' found");
+        assert_eq!(
+            error.message(),
+            "error: unexpected argument '--bogus' found"
+        );
         assert_eq!(error.causes(), ["Usage: nawa search [OPTIONS] <TERM>"]);
 
         // Progress lines are not part of the failure text.
@@ -1357,8 +1387,14 @@ mod tests {
         assert_eq!(error.message(), "pkexec: authorization failed");
         assert!(error.causes().is_empty());
 
-        assert_eq!(parse_error("", None, Some(1)).message(), "nawa exited with code 1");
-        assert_eq!(parse_error("  \n", None, None).message(), "nawa was terminated by a signal");
+        assert_eq!(
+            parse_error("", None, Some(1)).message(),
+            "nawa exited with code 1"
+        );
+        assert_eq!(
+            parse_error("  \n", None, None).message(),
+            "nawa was terminated by a signal"
+        );
     }
 
     #[test]
