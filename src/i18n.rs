@@ -3,8 +3,12 @@
 //! Every user-facing string lives here exactly once per language; the
 //! macro builds both tables from one definition, so a key cannot exist
 //! in one language without the other (and a test asserts no entry is
-//! empty). Package names, descriptions, and nawa's own error messages
-//! are data, not UI strings, and are never translated.
+//! empty). Package names, package summaries, and nawa's own error
+//! messages are data, not UI strings, and are never translated (the
+//! catalog's summaries are English, so they stay English in Arabic
+//! mode until nawa emits localized summaries). Group names and
+//! descriptions are the exception: nawa emits `name_en`/`name_ar`
+//! pairs and the UI picks by language (see `nawa::Group`).
 //!
 //! Arabic is the default and is right-to-left; English is left-to-right.
 //! The active language is process-global because rendering helpers are
@@ -253,6 +257,39 @@ define_strings! {
     remove_plan_verb: "إزالة", "remove";
     upgrade_plan_verb: "تحديث", "update";
     list_separator: "، ", ", ";
+    // Package category labels. nawa reports the category as the recipe
+    // tree's directory slug (English, e.g. "browser"); these are the
+    // store's presentation labels for the known slugs. An unknown slug
+    // passes through verbatim (data-owned).
+    cat_base: "الأساسيات", "Base";
+    cat_boot: "الإقلاع", "Boot";
+    cat_browser: "المتصفحات", "Browsers";
+    cat_cinnamon: "Cinnamon", "Cinnamon";
+    cat_containers: "الحاويات", "Containers";
+    cat_creative: "الإبداع", "Creative";
+    cat_desktop: "سطح المكتب", "Desktop";
+    cat_development: "التطوير", "Development";
+    cat_devtools: "أدوات التطوير", "Development tools";
+    cat_flatpak: "Flatpak", "Flatpak";
+    cat_games: "الألعاب", "Games";
+    cat_graphics: "الرسوميات", "Graphics";
+    cat_greeter: "شاشة الدخول", "Greeter";
+    cat_internet: "الإنترنت", "Internet";
+    cat_libs: "المكتبات", "Libraries";
+    cat_mate: "MATE", "MATE";
+    cat_media: "الوسائط", "Media";
+    cat_messaging: "المراسلة", "Messaging";
+    cat_multimedia: "الوسائط المتعددة", "Multimedia";
+    cat_net: "الشبكة", "Network";
+    cat_networking: "الشبكات", "Networking";
+    cat_office: "المكتب", "Office";
+    cat_peripherals: "الطرفيات", "Peripherals";
+    cat_security: "الأمان", "Security";
+    cat_system: "النظام", "System";
+    cat_toolchain: "سلسلة الأدوات", "Toolchain";
+    cat_tools: "الأدوات", "Tools";
+    cat_xfce: "Xfce", "Xfce";
+    cat_xorg: "Xorg", "Xorg";
 }
 
 #[cfg(test)]

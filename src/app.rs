@@ -938,7 +938,7 @@ impl StoreApp {
                 for (index, group) in groups.iter().enumerate() {
                     if chip(
                         ui,
-                        &display_text(&group.name),
+                        &group_name(group),
                         self.home_view == HomeView::Group(index),
                         tokens,
                     ) {
@@ -959,9 +959,10 @@ impl StoreApp {
             match self.home_view {
                 HomeView::Group(index) => {
                     if let Some(group) = groups.get(index) {
-                        let title = display_text(&group.name);
-                        let caption = display_text(&group.description);
-                        section_header(ui, &title, Some(&caption), tokens);
+                        let title = group_name(group);
+                        let caption = group_description(group);
+                        let caption = (!caption.trim().is_empty()).then_some(caption.as_str());
+                        section_header(ui, &title, caption, tokens);
                         ui.add_space(12.0);
                         let packages = group_packages(group);
                         if packages.is_empty() {
@@ -1117,7 +1118,7 @@ impl StoreApp {
                         // Publisher/category line, Microsoft Store style.
                         let mut line_parts: Vec<String> = Vec::new();
                         if let Some(category) = &info.category {
-                            line_parts.push(category.clone());
+                            line_parts.push(category_label(category).to_owned());
                         }
                         line_parts.extend(info.license.iter().cloned());
                         if !line_parts.is_empty() {
@@ -1280,7 +1281,7 @@ impl StoreApp {
             }
             facts.push((s().architecture, info.arch.clone()));
             if let Some(category) = &info.category {
-                facts.push((s().category, category.clone()));
+                facts.push((s().category, category_label(category).to_owned()));
             }
             if !info.license.is_empty() {
                 facts.push((s().license, info.license.join(s().list_separator)));
@@ -2158,6 +2159,58 @@ fn tx(logical: &str) -> String {
     display_text(logical)
 }
 
+/// Group name in the active UI language (`name_en`/`name_ar` from
+/// nawa, falling back to the canonical `name`), display-ordered.
+fn group_name(group: &Group) -> String {
+    display_text(group.display_name(i18n::current()))
+}
+
+/// Group description in the active UI language, display-ordered.
+fn group_description(group: &Group) -> String {
+    display_text(group.display_description(i18n::current()))
+}
+
+/// Presentation label for a nawa category slug (the recipe tree's
+/// directory name, e.g. `browser`), in the active language. Unknown
+/// slugs pass through verbatim — they are catalog data, and showing
+/// the slug beats inventing a translation. Logical order; callers
+/// apply `display_text`/`tx` when rendering.
+fn category_label(slug: &str) -> &str {
+    let strings = s();
+    match slug {
+        "base" => strings.cat_base,
+        "boot" => strings.cat_boot,
+        "browser" => strings.cat_browser,
+        "cinnamon" => strings.cat_cinnamon,
+        "containers" => strings.cat_containers,
+        "creative" => strings.cat_creative,
+        "desktop" => strings.cat_desktop,
+        "development" => strings.cat_development,
+        "devtools" => strings.cat_devtools,
+        "flatpak" => strings.cat_flatpak,
+        "games" => strings.cat_games,
+        "graphics" => strings.cat_graphics,
+        "greeter" => strings.cat_greeter,
+        "internet" => strings.cat_internet,
+        "libs" => strings.cat_libs,
+        "mate" => strings.cat_mate,
+        "media" => strings.cat_media,
+        "messaging" => strings.cat_messaging,
+        "multimedia" => strings.cat_multimedia,
+        "net" => strings.cat_net,
+        "networking" => strings.cat_networking,
+        "office" => strings.cat_office,
+        "peripherals" => strings.cat_peripherals,
+        "security" => strings.cat_security,
+        "system" => strings.cat_system,
+        "toolchain" => strings.cat_toolchain,
+        "tools" => strings.cat_tools,
+        "xfce" => strings.cat_xfce,
+        "xorg" => strings.cat_xorg,
+        other => other,
+    }
+}
+
 /// Substitute `{placeholder}` markers in a string-table template.
 fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let mut filled = template.to_string();
@@ -2557,14 +2610,14 @@ fn hero_banner(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(display_text(&group.name))
+                RichText::new(group_name(group))
                     .size(34.0)
                     .family(theme::semibold_family())
                     .color(Color32::WHITE),
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(display_text(&group.description))
+                RichText::new(group_description(group))
                     .size(15.0)
                     .color(with_alpha(Color32::WHITE, 220)),
             );
@@ -2614,14 +2667,14 @@ fn row_header(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
         let column_width = (ui.available_width() - 130.0).max(160.0);
         start_column(ui, column_width, |ui| {
             ui.label(
-                RichText::new(display_text(&group.name))
+                RichText::new(group_name(group))
                     .size(20.0)
                     .family(theme::semibold_family())
                     .color(tokens.text),
             );
-            if !group.description.trim().is_empty() {
+            if !group.display_description(i18n::current()).trim().is_empty() {
                 ui.label(
-                    RichText::new(display_text(&group.description))
+                    RichText::new(group_description(group))
                         .small()
                         .color(tokens.muted_text),
                 );
@@ -3051,10 +3104,13 @@ fn group_card(
             Icon::Folder.paint(ui.painter(), rect.shrink(13.0), tokens.on_primary);
             ui.add_space(4.0);
             ui.label(
-                RichText::new(display_text(&truncate(&group.name, 26)))
-                    .size(16.0)
-                    .family(theme::semibold_family())
-                    .color(tokens.text),
+                RichText::new(display_text(&truncate(
+                    group.display_name(i18n::current()),
+                    26,
+                )))
+                .size(16.0)
+                .family(theme::semibold_family())
+                .color(tokens.text),
             );
         });
         ui.add_space(8.0);
@@ -3063,9 +3119,12 @@ fn group_card(
             Layout::top_down(direction::start_align(ui)),
             |ui| {
                 ui.label(
-                    RichText::new(display_text(&truncate(&group.description, 90)))
-                        .small()
-                        .color(tokens.muted_text),
+                    RichText::new(display_text(&truncate(
+                        group.display_description(i18n::current()),
+                        90,
+                    )))
+                    .small()
+                    .color(tokens.muted_text),
                 );
             },
         );
@@ -3149,7 +3208,12 @@ fn search_card(
                     );
                     ui.add_space(6.0);
                     let line = if result.summary.trim().is_empty() {
-                        result.category.clone().unwrap_or_default()
+                        result
+                            .category
+                            .as_deref()
+                            .map(category_label)
+                            .unwrap_or_default()
+                            .to_owned()
                     } else {
                         truncate(&result.summary, 110)
                     };
@@ -3186,7 +3250,12 @@ fn search_card(
             Layout::top_down(direction::start_align(ui)),
             |ui| {
                 let line = if result.summary.trim().is_empty() {
-                    result.category.clone().unwrap_or_default()
+                    result
+                        .category
+                        .as_deref()
+                        .map(category_label)
+                        .unwrap_or_default()
+                        .to_owned()
                 } else {
                     truncate(&result.summary, 72)
                 };
@@ -3381,7 +3450,9 @@ fn installed_row(
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{CARD_GAP, Lang, error_detail, grid_columns, row_card_width, user_error};
+    use super::{
+        CARD_GAP, Lang, category_label, error_detail, grid_columns, row_card_width, user_error,
+    };
 
     #[test]
     fn columns_follow_width_with_store_density() {
@@ -3410,6 +3481,21 @@ mod layout_tests {
                 "width={width} count={count} spanned={spanned}"
             );
         }
+    }
+
+    #[test]
+    fn category_labels_follow_the_ui_language() {
+        // Known slugs localize; the table is process-global, so set
+        // each language explicitly and restore Arabic afterwards.
+        crate::i18n::set_current(Lang::English);
+        assert_eq!(category_label("internet"), "Internet");
+        assert_eq!(category_label("browser"), "Browsers");
+        assert_eq!(category_label("multimedia"), "Multimedia");
+        crate::i18n::set_current(Lang::Arabic);
+        assert_eq!(category_label("internet"), "الإنترنت");
+        assert_eq!(category_label("browser"), "المتصفحات");
+        // Unknown slugs are catalog data and pass through verbatim.
+        assert_eq!(category_label("some-new-dir"), "some-new-dir");
     }
 
     #[test]
