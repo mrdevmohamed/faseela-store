@@ -8,7 +8,8 @@
 //! `faseela-ui` (macOS neutrals, IBM Plex); no ratings or screenshots are
 //! invented — where the catalog has no data yet, the UI says so.
 //!
-//! Arabic RTL is the primary interface. Every `nawa` call runs on a
+//! Arabic RTL is the default interface; English LTR is one toggle away
+//! (see `i18n`). Every `nawa` call runs on a
 //! background thread and reports back over an `mpsc` channel that `ui()`
 //! drains each frame; workers clone the egui context and request a repaint
 //! after sending, so the interface never blocks on package work and never
@@ -32,6 +33,7 @@ use faseela_ui::{
 };
 
 use crate::{
+    i18n::{self, Lang},
     mark,
     nawa::{
         Action, Client, Group, InstalledPackage, NawaError, PackageInfo, Plan, Progress,
@@ -40,6 +42,7 @@ use crate::{
 };
 
 const SETTINGS_KEY: &str = "faseela-store-settings";
+const LANGUAGE_KEY: &str = "faseela-store-language";
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_ROWS: usize = 200;
 const MAX_GROUP_PACKAGES: usize = 300;
@@ -72,6 +75,7 @@ pub struct CliArgs {
     pub theme: Option<ThemePreset>,
     pub package: Option<String>,
     pub search: Option<String>,
+    pub lang: Option<Lang>,
     /// Initial window size (`--size WIDTHxHEIGHT`), for screenshots.
     pub size: Option<(f32, f32)>,
 }
@@ -94,44 +98,69 @@ impl OwnAction {
         }
     }
 
-    /// Imperative label for buttons: تثبيت / إزالة / تحديث.
+    /// Imperative label for buttons, in the active language.
     fn verb(self) -> &'static str {
+        let strings = i18n::strings();
         match self {
-            OwnAction::Install => "تثبيت",
-            OwnAction::Remove => "إزالة",
-            OwnAction::Upgrade => "تحديث",
+            OwnAction::Install => strings.install,
+            OwnAction::Remove => strings.remove,
+            OwnAction::Upgrade => strings.upgrade,
+        }
+    }
+
+    /// Noun form for "preparing the … plan".
+    fn noun(self) -> &'static str {
+        let strings = i18n::strings();
+        match self {
+            OwnAction::Install => strings.install_noun,
+            OwnAction::Remove => strings.remove_noun,
+            OwnAction::Upgrade => strings.upgrade_noun,
+        }
+    }
+
+    /// Verb form inside the plan-confirmation sentence.
+    fn plan_verb(self) -> &'static str {
+        let strings = i18n::strings();
+        match self {
+            OwnAction::Install => strings.install_plan_verb,
+            OwnAction::Remove => strings.remove_plan_verb,
+            OwnAction::Upgrade => strings.upgrade_plan_verb,
         }
     }
 
     fn confirm_title(self) -> &'static str {
+        let strings = i18n::strings();
         match self {
-            OwnAction::Install => "تأكيد التثبيت",
-            OwnAction::Remove => "تأكيد الإزالة",
-            OwnAction::Upgrade => "تأكيد التحديث",
+            OwnAction::Install => strings.confirm_install,
+            OwnAction::Remove => strings.confirm_remove,
+            OwnAction::Upgrade => strings.confirm_upgrade,
         }
     }
 
     fn running_title(self) -> &'static str {
+        let strings = i18n::strings();
         match self {
-            OwnAction::Install => "جارٍ التثبيت",
-            OwnAction::Remove => "جارٍ الإزالة",
-            OwnAction::Upgrade => "جارٍ التحديث",
+            OwnAction::Install => strings.installing,
+            OwnAction::Remove => strings.removing,
+            OwnAction::Upgrade => strings.upgrading,
         }
     }
 
     fn success_title(self) -> &'static str {
+        let strings = i18n::strings();
         match self {
-            OwnAction::Install => "تم التثبيت بنجاح",
-            OwnAction::Remove => "تمت الإزالة بنجاح",
-            OwnAction::Upgrade => "تم التحديث بنجاح",
+            OwnAction::Install => strings.install_success,
+            OwnAction::Remove => strings.remove_success,
+            OwnAction::Upgrade => strings.upgrade_success,
         }
     }
 
     fn failure_title(self) -> &'static str {
+        let strings = i18n::strings();
         match self {
-            OwnAction::Install => "فشل التثبيت",
-            OwnAction::Remove => "فشلت الإزالة",
-            OwnAction::Upgrade => "فشل التحديث",
+            OwnAction::Install => strings.install_failure,
+            OwnAction::Remove => strings.remove_failure,
+            OwnAction::Upgrade => strings.upgrade_failure,
         }
     }
 }
@@ -241,10 +270,11 @@ enum UiAction {
     RetryDetail,
     Plan(OwnAction, Vec<String>),
     SelectGroup(Option<usize>),
-    /// Open a group's full package grid in the Apps section ("عرض الكل").
+    /// Open a group's full package grid in the Apps section ("see all").
     OpenGroup(usize),
     SelectSection(usize),
     ToggleTheme,
+    ToggleLanguage,
     SearchNow,
     RetryGroups,
     RetrySearch,
@@ -260,6 +290,8 @@ pub struct StoreApp {
     /// `faseela_ui::Shell`, whose sidebar footer is hardcoded English
     /// ("Theme / Right to left") with no localization hook.
     settings: AppSettings,
+    /// Interface language; drives `settings.rtl` (Arabic RTL, English LTR).
+    lang: Lang,
     /// Selected navigation-rail section: 0 home, 1 apps, 2 installed,
     /// 3 updates.
     selected: usize,
@@ -300,9 +332,23 @@ impl StoreApp {
         if let Some(theme) = args.theme {
             settings.theme = theme;
         }
+        // Language: CLI override, else the persisted choice, else Arabic.
+        // It drives the layout direction, so the persisted direction in
+        // the appearance settings is overridden to match.
+        let lang = args
+            .lang
+            .or_else(|| {
+                cc.storage
+                    .and_then(|storage| storage.get_string(LANGUAGE_KEY))
+                    .and_then(|code| Lang::from_code(&code))
+            })
+            .unwrap_or_default();
+        settings.rtl = lang.is_rtl();
+        i18n::set_current(lang);
 
         let mut app = Self {
             settings,
+            lang,
             selected: args.page.section_index(),
             tx,
             rx,
@@ -515,8 +561,9 @@ impl StoreApp {
                             // Stored in logical order; the error dialog
                             // applies display_text when rendering.
                             self.error_dialog = Some(user_error(
-                                "تعذّر إعداد خطة التنفيذ. لم يتغيّر شيء على الجهاز.",
+                                i18n::strings().plan_failed_wrapper,
                                 &error,
+                                self.lang,
                             ));
                         }
                     }
@@ -554,8 +601,8 @@ impl StoreApp {
                     match result {
                         Ok(()) => {
                             self.toasts.push(
-                                Toast::new(ToastTone::Success, ar(action.success_title()))
-                                    .message(ar(&names.join("، "))),
+                                Toast::new(ToastTone::Success, tx(action.success_title()))
+                                    .message(tx(&names.join(i18n::strings().list_separator))),
                             );
                             // Refresh everything the action may have changed.
                             self.load_installed(ctx);
@@ -573,9 +620,9 @@ impl StoreApp {
                         }
                         Err(error) => {
                             self.toasts
-                                .push(Toast::new(ToastTone::Error, ar(action.failure_title())));
+                                .push(Toast::new(ToastTone::Error, tx(action.failure_title())));
                             let wrapper = format!("{}.", action.failure_title());
-                            self.error_dialog = Some(user_error(&wrapper, &error));
+                            self.error_dialog = Some(user_error(&wrapper, &error, self.lang));
                             self.load_installed(ctx);
                             self.load_outdated(ctx);
                         }
@@ -622,6 +669,11 @@ impl StoreApp {
                 } else {
                     ThemePreset::Light
                 };
+            }
+            UiAction::ToggleLanguage => {
+                self.lang = self.lang.other();
+                self.settings.rtl = self.lang.is_rtl();
+                i18n::set_current(self.lang);
             }
             UiAction::SearchNow => {
                 self.search_debounce = None;
@@ -700,20 +752,20 @@ impl StoreApp {
             HomeView::Results => {
                 let term = self.search_requested.clone().unwrap_or_default();
                 let heading = if term.is_empty() {
-                    ar("كل الحزم")
+                    tx(s().all_packages)
                 } else {
-                    ar(&format!("نتائج البحث عن «{term}»"))
+                    tx(&fill(s().search_results_for, &[("term", &term)]))
                 };
                 page_title(ui, &heading, tokens);
                 if self.search.loading && results.is_none() {
-                    loading_row(ui, "جارٍ البحث…");
+                    loading_row(ui, s().searching);
                 } else if let Some(error) = &self.search.error {
-                    if error_state(ui, "فشل البحث", error) {
+                    if error_state(ui, s().search_failed, error) {
                         action = Some(UiAction::RetrySearch);
                     }
                 } else if let Some(results) = &results {
                     if results.is_empty() {
-                        empty_state(ui, "لا نتائج", "لا توجد حزم مطابقة. جرّب كلمة بحث أخرى.", None);
+                        empty_state(ui, s().no_results, s().no_results_desc, None);
                     } else {
                         let total = results.len();
                         // Grid rows stretched to the full page width.
@@ -749,8 +801,12 @@ impl StoreApp {
                         if total > MAX_ROWS {
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(ar(&format!(
-                                    "يُعرض أول {MAX_ROWS} نتيجة من {total}. ضيّق كلمة البحث."
+                                RichText::new(tx(&fill(
+                                    s().showing_first_results,
+                                    &[
+                                        ("shown", &MAX_ROWS.to_string()),
+                                        ("total", &total.to_string()),
+                                    ],
                                 )))
                                 .small()
                                 .color(tokens.muted_text),
@@ -763,14 +819,14 @@ impl StoreApp {
                 if self.groups.loading && groups.is_none() {
                     hero_placeholder(ui, tokens, palette);
                     ui.add_space(18.0);
-                    loading_row(ui, "جارٍ تحميل المجموعات…");
+                    loading_row(ui, s().loading_groups);
                 } else if let Some(error) = &self.groups.error {
-                    if error_state(ui, "تعذّر تحميل المجموعات", error) {
+                    if error_state(ui, s().groups_failed, error) {
                         action = Some(UiAction::RetryGroups);
                     }
                 } else if let Some(groups) = &groups {
                     if groups.is_empty() {
-                        empty_state(ui, "لا توجد مجموعات", "لم يُرجع nawa أي مجموعات حزم.", None);
+                        empty_state(ui, s().no_groups, s().no_groups_desc, None);
                     } else {
                         // Featured hero: the first group, Microsoft Store
                         // style — gradient artwork, big title, one action.
@@ -873,7 +929,7 @@ impl StoreApp {
             ui.with_layout(wrap_layout(ui), |ui| {
                 if chip(
                     ui,
-                    &ar("الكل"),
+                    &tx(s().all),
                     self.home_view == HomeView::Overview,
                     tokens,
                 ) {
@@ -894,9 +950,9 @@ impl StoreApp {
         }
 
         if self.groups.loading && groups.is_none() {
-            loading_row(ui, "جارٍ تحميل المجموعات…");
+            loading_row(ui, s().loading_groups);
         } else if let Some(error) = &self.groups.error {
-            if error_state(ui, "تعذّر تحميل المجموعات", error) {
+            if error_state(ui, s().groups_failed, error) {
                 action = Some(UiAction::RetryGroups);
             }
         } else if let Some(groups) = &groups {
@@ -909,7 +965,7 @@ impl StoreApp {
                         ui.add_space(12.0);
                         let packages = group_packages(group);
                         if packages.is_empty() {
-                            empty_state(ui, "مجموعة فارغة", "لا تحتوي هذه المجموعة على حزم.", None);
+                            empty_state(ui, s().empty_group, s().empty_group_desc, None);
                         } else {
                             let total = packages.len();
                             let page_width = ui.available_width();
@@ -953,8 +1009,12 @@ impl StoreApp {
                             if total > MAX_GROUP_PACKAGES {
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new(ar(&format!(
-                                        "يُعرض أول {MAX_GROUP_PACKAGES} حزمة من {total}. استخدم البحث للوصول إلى الباقي."
+                                    RichText::new(tx(&fill(
+                                        s().showing_first_group,
+                                        &[
+                                            ("shown", &MAX_GROUP_PACKAGES.to_string()),
+                                            ("total", &total.to_string()),
+                                        ],
                                     )))
                                     .small()
                                     .color(tokens.muted_text),
@@ -962,12 +1022,12 @@ impl StoreApp {
                             }
                         }
                     } else {
-                        empty_state(ui, "المجموعة غير متاحة", "اختر مجموعة أخرى من الأعلى.", None);
+                        empty_state(ui, s().group_unavailable, s().group_unavailable_desc, None);
                     }
                 }
                 _ => {
                     if groups.is_empty() {
-                        empty_state(ui, "لا توجد مجموعات", "لم يُرجع nawa أي مجموعات حزم.", None);
+                        empty_state(ui, s().no_groups, s().no_groups_desc, None);
                     } else {
                         let page_width = ui.available_width();
                         let columns = grid_columns(page_width, 238.0, 4);
@@ -1018,7 +1078,7 @@ impl StoreApp {
             .and_then(|updates| updates.iter().find(|update| update.name == detail.name));
 
         direction::horizontal(ui, |ui| {
-            if Button::new(ar("رجوع"))
+            if Button::new(tx(s().back))
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
                 .icon_vector(if rtl {
@@ -1035,9 +1095,9 @@ impl StoreApp {
         ui.add_space(10.0);
 
         if detail.loading && detail.info.is_none() {
-            loading_row(ui, "جارٍ تحميل معلومات الحزمة…");
+            loading_row(ui, s().loading_package);
         } else if let Some(error) = &detail.error {
-            if error_state(ui, "تعذّر تحميل معلومات الحزمة", error) {
+            if error_state(ui, s().package_failed, error) {
                 action = Some(UiAction::RetryDetail);
             }
         } else if let Some(info) = &detail.info {
@@ -1069,14 +1129,14 @@ impl StoreApp {
                         ui.add_space(6.0);
                         ui.with_layout(wrap_layout(ui), |ui| {
                             if info.installed {
-                                let label = ar("مثبتة");
+                                let label = tx(s().installed_badge);
                                 Badge::new(&label, BadgeTone::Success).show(ui);
                             } else {
-                                let label = ar("مجاني");
+                                let label = tx(s().free);
                                 Badge::new(&label, BadgeTone::Neutral).show(ui);
                             }
                             if update.is_some() {
-                                let label = ar("يوجد تحديث");
+                                let label = tx(s().update_available_badge);
                                 Badge::new(&label, BadgeTone::Warning).show(ui);
                             }
                             ui.label(
@@ -1092,7 +1152,7 @@ impl StoreApp {
                         start_column(ui, 190.0, |ui| {
                             ui.add_space(18.0);
                             if !info.installed {
-                                if Button::new(ar("تثبيت"))
+                                if Button::new(tx(s().install))
                                     .variant(ButtonVariant::Primary)
                                     .size(ControlSize::Large)
                                     .icon_vector(Icon::Download)
@@ -1108,7 +1168,7 @@ impl StoreApp {
                                 }
                             } else {
                                 if update.is_some()
-                                    && Button::new(ar("تحديث"))
+                                    && Button::new(tx(s().upgrade))
                                         .variant(ButtonVariant::Primary)
                                         .size(ControlSize::Large)
                                         .icon_vector(Icon::Refresh)
@@ -1123,7 +1183,7 @@ impl StoreApp {
                                     ));
                                 }
                                 ui.add_space(8.0);
-                                if Button::new(ar("إزالة"))
+                                if Button::new(tx(s().remove))
                                     .variant(ButtonVariant::Destructive)
                                     .size(ControlSize::Large)
                                     .icon_vector(Icon::Trash)
@@ -1140,7 +1200,10 @@ impl StoreApp {
                             }
                             if let Some((plan_action, _)) = &self.plan_loading {
                                 ui.add_space(8.0);
-                                let label = ar(&format!("جارٍ إعداد خطة {}…", plan_action.verb()));
+                                let label = tx(&fill(
+                                    s().preparing_plan,
+                                    &[("action", plan_action.noun())],
+                                ));
                                 LoadingIndicator::new().label(&label).show(ui);
                             }
                         });
@@ -1151,7 +1214,7 @@ impl StoreApp {
 
             // Screenshots strip: tasteful placeholders, clearly labeled —
             // real screenshots arrive with the catalog stage.
-            section_header(ui, &ar("لقطات الشاشة"), None, tokens);
+            section_header(ui, &tx(s().screenshots), None, tokens);
             ui.add_space(10.0);
             // Three tiles stretched across the full page width.
             let page_width = ui.available_width();
@@ -1181,7 +1244,7 @@ impl StoreApp {
                 });
             ui.add_space(6.0);
             ui.label(
-                RichText::new(ar("لقطات الشاشة الحقيقية قادمة مع كتالوج المتجر."))
+                RichText::new(tx(s().screenshots_note))
                     .small()
                     .color(tokens.muted_text),
             );
@@ -1189,7 +1252,7 @@ impl StoreApp {
 
             // Description.
             if !info.summary.trim().is_empty() {
-                section_header(ui, &ar("الوصف"), None, tokens);
+                section_header(ui, &tx(s().description), None, tokens);
                 ui.add_space(8.0);
                 panel(ui, palette, |ui| {
                     ui.label(
@@ -1202,31 +1265,31 @@ impl StoreApp {
             }
 
             // Info table.
-            section_header(ui, &ar("معلومات إضافية"), None, tokens);
+            section_header(ui, &tx(s().additional_info), None, tokens);
             ui.add_space(10.0);
             let mut facts: Vec<(&str, String)> =
-                vec![("الإصدار", version_rel(&info.version, &info.rel))];
+                vec![(s().version, version_rel(&info.version, &info.rel))];
             if let Some(installed_version) = &info.installed_version {
-                facts.push(("الإصدار المثبت", installed_version.clone()));
+                facts.push((s().installed_version, installed_version.clone()));
             }
             if let Some(update) = update {
                 facts.push((
-                    "التحديث المتاح",
+                    s().available_update,
                     version_rel(&update.available_version, &update.available_rel),
                 ));
             }
-            facts.push(("المعمارية", info.arch.clone()));
+            facts.push((s().architecture, info.arch.clone()));
             if let Some(category) = &info.category {
-                facts.push(("التصنيف", category.clone()));
+                facts.push((s().category, category.clone()));
             }
             if !info.license.is_empty() {
-                facts.push(("الترخيص", info.license.join("، ")));
+                facts.push((s().license, info.license.join(s().list_separator)));
             }
             if let Some(size) = info.installed_size {
-                facts.push(("الحجم بعد التثبيت", format_bytes_raw(size)));
+                facts.push((s().installed_size, format_bytes_raw(size)));
             }
             if let Some(reason) = info.reason.reason_text() {
-                facts.push(("سبب التثبيت", reason_label(reason).to_owned()));
+                facts.push((s().install_reason, reason_label(reason).to_owned()));
             }
             panel(ui, palette, |ui| {
                 // Two fact columns spread across the panel width.
@@ -1252,7 +1315,7 @@ impl StoreApp {
 
             // Dependencies, clickable through to their own detail pages.
             if !info.depends_run.is_empty() {
-                let title = ar("يعتمد على");
+                let title = tx(s().depends_on);
                 section_header(ui, &title, None, tokens);
                 ui.add_space(8.0);
                 ui.with_layout(wrap_layout(ui), |ui| {
@@ -1265,7 +1328,7 @@ impl StoreApp {
                 ui.add_space(16.0);
             }
             if !info.depends_build.is_empty() {
-                let title = ar("اعتماديات البناء");
+                let title = tx(s().build_dependencies);
                 section_header(ui, &title, None, tokens);
                 ui.add_space(8.0);
                 ui.with_layout(wrap_layout(ui), |ui| {
@@ -1298,12 +1361,12 @@ impl StoreApp {
                 ui,
                 "faseela-store-installed-filter",
                 &mut self.installed_filter,
-                "ابحث في الحزم المثبتة…",
+                s().installed_filter_hint,
                 field_width,
                 tokens,
                 palette,
             );
-            if Button::new(ar("تحديث القائمة"))
+            if Button::new(tx(s().refresh_list))
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
                 .icon_vector(Icon::Refresh)
@@ -1314,7 +1377,7 @@ impl StoreApp {
                 action = Some(UiAction::RefreshInstalled);
             }
             if self.installed.loading {
-                let label = ar("جارٍ التحميل…");
+                let label = tx(s().loading);
                 LoadingIndicator::new().label(&label).show(ui);
             }
         });
@@ -1322,9 +1385,9 @@ impl StoreApp {
 
         let installed = self.installed.data.take();
         if self.installed.loading && installed.is_none() {
-            loading_row(ui, "جارٍ تحميل الحزم المثبتة…");
+            loading_row(ui, s().loading_installed);
         } else if let Some(error) = &self.installed.error {
-            if error_state(ui, "تعذّر تحميل الحزم المثبتة", error) {
+            if error_state(ui, s().installed_failed, error) {
                 action = Some(UiAction::RetryInstalled);
             }
         } else if let Some(packages) = &installed {
@@ -1336,13 +1399,16 @@ impl StoreApp {
                 })
                 .collect();
             ui.label(
-                RichText::new(ar(&format!(
-                    "{} حزمة مثبتة{}",
-                    packages.len(),
+                RichText::new(tx(&format!(
+                    "{}{}",
+                    counted(s().installed_count_one, s().installed_count, packages.len()),
                     if filter.is_empty() {
                         String::new()
                     } else {
-                        format!("، {} مطابقة للبحث", matching.len())
+                        fill(
+                            s().matching_suffix,
+                            &[("count", &matching.len().to_string())],
+                        )
                     }
                 )))
                 .small()
@@ -1350,19 +1416,9 @@ impl StoreApp {
             );
             ui.add_space(8.0);
             if packages.is_empty() {
-                empty_state(
-                    ui,
-                    "لا توجد حزم مثبتة",
-                    "لم يُرجع nawa أي حزم مثبتة على هذا الجهاز.",
-                    None,
-                );
+                empty_state(ui, s().no_installed, s().no_installed_desc, None);
             } else if matching.is_empty() {
-                empty_state(
-                    ui,
-                    "لا نتائج مطابقة",
-                    "لا توجد حزمة مثبتة بهذا الاسم. جرّب كلمة أخرى.",
-                    None,
-                );
+                empty_state(ui, s().no_matching, s().no_matching_desc, None);
             } else {
                 for package in matching.iter().take(MAX_ROWS) {
                     match installed_row(ui, package, busy, tokens, palette) {
@@ -1381,9 +1437,12 @@ impl StoreApp {
                 }
                 if matching.len() > MAX_ROWS {
                     ui.label(
-                        RichText::new(ar(&format!(
-                            "يُعرض أول {MAX_ROWS} حزمة من {}. ضيّق البحث.",
-                            matching.len()
+                        RichText::new(tx(&fill(
+                            s().showing_first_installed,
+                            &[
+                                ("shown", &MAX_ROWS.to_string()),
+                                ("total", &matching.len().to_string()),
+                            ],
                         )))
                         .small()
                         .color(tokens.muted_text),
@@ -1410,12 +1469,15 @@ impl StoreApp {
         let selected_count = self.selected_updates.len();
 
         direction::horizontal(ui, |ui| {
-            if Button::new(ar(&format!("تحديث المحدد ({selected_count})")))
-                .variant(ButtonVariant::Primary)
-                .icon_vector(Icon::Download)
-                .enabled(!busy && selected_count > 0)
-                .show(ui)
-                .clicked()
+            if Button::new(tx(&fill(
+                s().update_selected,
+                &[("count", &selected_count.to_string())],
+            )))
+            .variant(ButtonVariant::Primary)
+            .icon_vector(Icon::Download)
+            .enabled(!busy && selected_count > 0)
+            .show(ui)
+            .clicked()
             {
                 let names: Vec<String> = outdated
                     .as_ref()
@@ -1429,7 +1491,7 @@ impl StoreApp {
                     .unwrap_or_default();
                 action = Some(UiAction::Plan(OwnAction::Upgrade, names));
             }
-            if Button::new(ar("تحديث الكل"))
+            if Button::new(tx(s().update_all))
                 .variant(ButtonVariant::Outline)
                 .enabled(!busy && update_count > 0)
                 .show(ui)
@@ -1441,7 +1503,7 @@ impl StoreApp {
                     .unwrap_or_default();
                 action = Some(UiAction::Plan(OwnAction::Upgrade, names));
             }
-            if Button::new(ar("إعادة الفحص"))
+            if Button::new(tx(s().recheck))
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
                 .icon_vector(Icon::Refresh)
@@ -1452,23 +1514,23 @@ impl StoreApp {
                 action = Some(UiAction::RefreshOutdated);
             }
             if self.outdated.loading {
-                let label = ar("جارٍ الفحص…");
+                let label = tx(s().checking);
                 LoadingIndicator::new().label(&label).show(ui);
             }
         });
         ui.add_space(12.0);
 
         if self.outdated.loading && outdated.is_none() {
-            loading_row(ui, "جارٍ فحص التحديثات…");
+            loading_row(ui, s().checking_updates);
         } else if let Some(error) = &self.outdated.error {
-            if error_state(ui, "تعذّر فحص التحديثات", error) {
+            if error_state(ui, s().updates_failed, error) {
                 action = Some(UiAction::RetryOutdated);
             }
         } else if let Some(updates) = &outdated {
             if updates.is_empty() {
-                let title = ar("كل شيء محدّث");
-                let description = ar("لا توجد تحديثات متاحة حاليًا.");
-                let retry = ar("إعادة الفحص");
+                let title = tx(s().all_updated);
+                let description = tx(s().all_updated_desc);
+                let retry = tx(s().recheck);
                 let width = ui.available_width();
                 if start_column(ui, width, |ui| {
                     EmptyState::new(&title)
@@ -1483,11 +1545,15 @@ impl StoreApp {
             } else {
                 direction::horizontal(ui, |ui| {
                     ui.label(
-                        RichText::new(ar(&format!("{update_count} تحديث متاح")))
-                            .small()
-                            .color(tokens.muted_text),
+                        RichText::new(tx(&counted(
+                            s().updates_available_one,
+                            s().updates_available,
+                            update_count,
+                        )))
+                        .small()
+                        .color(tokens.muted_text),
                     );
-                    if Button::new(ar("تحديد الكل"))
+                    if Button::new(tx(s().select_all))
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Small)
                         .show(ui)
@@ -1497,7 +1563,7 @@ impl StoreApp {
                             self.selected_updates.insert(update.name.clone());
                         }
                     }
-                    if Button::new(ar("إلغاء التحديد"))
+                    if Button::new(tx(s().clear_selection))
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Small)
                         .show(ui)
@@ -1536,16 +1602,24 @@ impl StoreApp {
                             }
                             ui.with_layout(direction::trailing(ui), |ui| {
                                 ui.label(
-                                    RichText::new(ar(&format!(
-                                        "من {} إلى {}",
-                                        version_rel(
-                                            &update.installed_version,
-                                            &update.installed_rel
-                                        ),
-                                        version_rel(
-                                            &update.available_version,
-                                            &update.available_rel
-                                        )
+                                    RichText::new(tx(&fill(
+                                        s().from_to,
+                                        &[
+                                            (
+                                                "from",
+                                                &version_rel(
+                                                    &update.installed_version,
+                                                    &update.installed_rel,
+                                                ),
+                                            ),
+                                            (
+                                                "to",
+                                                &version_rel(
+                                                    &update.available_version,
+                                                    &update.available_rel,
+                                                ),
+                                            ),
+                                        ],
                                     )))
                                     .small()
                                     .color(tokens.muted_text),
@@ -1557,9 +1631,12 @@ impl StoreApp {
                 }
                 if updates.len() > MAX_ROWS {
                     ui.label(
-                        RichText::new(ar(&format!(
-                            "يُعرض أول {MAX_ROWS} تحديث من {}. «تحديث الكل» يشمل الجميع.",
-                            updates.len()
+                        RichText::new(tx(&fill(
+                            s().showing_first_updates,
+                            &[
+                                ("shown", &MAX_ROWS.to_string()),
+                                ("total", &updates.len().to_string()),
+                            ],
                         )))
                         .small()
                         .color(tokens.muted_text),
@@ -1591,14 +1668,14 @@ impl StoreApp {
             return;
         };
         let tokens = theme::active_tokens(ctx);
-        let title = ar(pending.action.confirm_title());
-        let cancel = ar("إلغاء");
+        let title = tx(pending.action.confirm_title());
+        let cancel = tx(s().cancel);
         let blocked = pending.plan.blocked;
         // A blocked plan cannot be confirmed: the dialog only offers closing.
         let primary = if blocked {
-            ar("إغلاق")
+            tx(s().close)
         } else {
-            ar(pending.action.verb())
+            tx(pending.action.verb())
         };
         let mut dialog = Dialog::new(&title).primary_label(&primary).width(560.0);
         if !blocked {
@@ -1608,10 +1685,16 @@ impl StoreApp {
         }
         let response = dialog.show(ctx, |ui| {
             ui.label(
-                RichText::new(ar(&format!(
-                    "سيقوم nawa بتنفيذ {} على {} حزمة:",
-                    pending.action.verb(),
-                    pending.plan.packages.len()
+                RichText::new(tx(&fill(
+                    if pending.plan.packages.len() == 1 {
+                        s().plan_intro_one
+                    } else {
+                        s().plan_intro
+                    },
+                    &[
+                        ("verb", pending.action.plan_verb()),
+                        ("count", &pending.plan.packages.len().to_string()),
+                    ],
                 )))
                 .color(tokens.text),
             );
@@ -1637,16 +1720,22 @@ impl StoreApp {
                             Badge::new(&action_label, BadgeTone::Neutral).show(ui);
                             if let Some(size) = package.download_size {
                                 ui.label(
-                                    RichText::new(ar(&format!("تنزيل {}", format_bytes_raw(size))))
-                                        .small()
-                                        .color(tokens.muted_text),
+                                    RichText::new(tx(&fill(
+                                        s().download_size,
+                                        &[("size", &format_bytes_raw(size))],
+                                    )))
+                                    .small()
+                                    .color(tokens.muted_text),
                                 );
                             }
                             if let Some(size) = package.installed_size {
                                 ui.label(
-                                    RichText::new(ar(&format!("حجم {}", format_bytes_raw(size))))
-                                        .small()
-                                        .color(tokens.muted_text),
+                                    RichText::new(tx(&fill(
+                                        s().size_label,
+                                        &[("size", &format_bytes_raw(size))],
+                                    )))
+                                    .small()
+                                    .color(tokens.muted_text),
                                 );
                             }
                         });
@@ -1664,20 +1753,20 @@ impl StoreApp {
             if pending.action != OwnAction::Remove || pending.plan.download_total > 0 {
                 info_row(
                     ui,
-                    "إجمالي التنزيل",
+                    s().download_total,
                     &format_bytes_raw(pending.plan.download_total),
                     tokens,
                 );
             }
             info_row(
                 ui,
-                "الحجم الإجمالي بعد التنفيذ",
+                s().installed_total,
                 &format_bytes_raw(pending.plan.installed_total),
                 tokens,
             );
             if blocked {
                 ui.add_space(8.0);
-                let label = ar("هذه الخطة محظورة ولا يمكن تنفيذها");
+                let label = tx(s().plan_blocked);
                 Badge::new(&label, BadgeTone::Error).show(ui);
             }
             for note in &pending.plan.notes {
@@ -1706,8 +1795,8 @@ impl StoreApp {
             return;
         };
         let tokens = theme::active_tokens(ctx);
-        let title = ar(running.action.running_title());
-        let primary = ar("جارٍ التنفيذ…");
+        let title = tx(running.action.running_title());
+        let primary = tx(s().running);
         // The primary button is inert while work runs; closing the dialog
         // would not stop nawa, so it simply stays until RunDone arrives.
         Dialog::new(&title)
@@ -1715,7 +1804,9 @@ impl StoreApp {
             .no_secondary()
             .width(520.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(ar(&running.names.join("، "))).color(tokens.text));
+                ui.label(
+                    RichText::new(tx(&running.names.join(s().list_separator))).color(tokens.text),
+                );
                 ui.add_space(10.0);
                 match running.fraction {
                     Some(fraction) => {
@@ -1734,7 +1825,7 @@ impl StoreApp {
                             .step_label
                             .as_deref()
                             .map(display_text)
-                            .unwrap_or_else(|| ar("جارٍ العمل…"));
+                            .unwrap_or_else(|| tx(s().working));
                         LoadingIndicator::new().label(&label).show(ui);
                     }
                 }
@@ -1764,8 +1855,8 @@ impl StoreApp {
             return;
         };
         let tokens = theme::active_tokens(ctx);
-        let title = ar("حدث خطأ");
-        let ok = ar("حسنًا");
+        let title = tx(s().error_title);
+        let ok = tx(s().ok);
         let response = Dialog::new(&title)
             .primary_label(&ok)
             .no_secondary()
@@ -1799,10 +1890,10 @@ impl StoreApp {
             .as_ref()
             .map_or(0, |updates| updates.len());
         let sections: [(Icon, &str, usize); 4] = [
-            (Icon::App, "الرئيسية", 0),
-            (Icon::Folder, "التصنيفات", 0),
-            (Icon::List, "المكتبة", 0),
-            (Icon::Download, "التحديثات", update_count),
+            (Icon::App, s().home, 0),
+            (Icon::Folder, s().categories, 0),
+            (Icon::List, s().library, 0),
+            (Icon::Download, s().updates, update_count),
         ];
         let mut action: Option<UiAction> = None;
 
@@ -1830,7 +1921,7 @@ impl StoreApp {
                 mark::paint_mark(ui.painter(), rect);
                 ui.add_space(7.0);
                 ui.label(
-                    RichText::new(ar("متجر فاسيلا"))
+                    RichText::new(tx(s().store_name))
                         .size(13.0)
                         .family(theme::semibold_family())
                         .color(tokens.text),
@@ -1850,12 +1941,34 @@ impl StoreApp {
                     }
                     ui.add_space(4.0);
                 }
-                // Appearance toggle pinned near the bottom, Arabic-labeled
-                // (replaces the library shell's English footer).
+                // Language and appearance toggles pinned near the bottom
+                // (replacing the library shell's English footer). The
+                // language item is labeled with the language it switches
+                // to; switching also flips the layout direction.
                 let used = ui.cursor().min.y - rail_rect.min.y;
-                let spacer = (height - used - 96.0).max(8.0);
+                let spacer = (height - used - 162.0).max(8.0);
                 ui.add_space(spacer);
-                if nav_item(ui, Icon::Settings, "المظهر", 0, false, tokens, palette) {
+                if nav_item(
+                    ui,
+                    Icon::Document,
+                    s().other_language,
+                    0,
+                    false,
+                    tokens,
+                    palette,
+                ) {
+                    action = Some(UiAction::ToggleLanguage);
+                }
+                ui.add_space(4.0);
+                if nav_item(
+                    ui,
+                    Icon::Settings,
+                    s().appearance,
+                    0,
+                    false,
+                    tokens,
+                    palette,
+                ) {
                     action = Some(UiAction::ToggleTheme);
                 }
             },
@@ -1876,10 +1989,10 @@ impl StoreApp {
         let mut action: Option<UiAction> = None;
 
         let title = match self.selected {
-            1 => "التصنيفات",
-            2 => "المكتبة",
-            3 => "التحديثات",
-            _ => "الرئيسية",
+            1 => s().categories,
+            2 => s().library,
+            3 => s().updates,
+            _ => s().home,
         };
         direction::horizontal(ui, |ui| {
             // Title at the reading start, search centred in the whole
@@ -1890,7 +2003,7 @@ impl StoreApp {
             start_column(ui, title_width, |ui| {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(ar(title))
+                    RichText::new(tx(title))
                         .size(20.0)
                         .family(theme::semibold_family())
                         .color(tokens.text),
@@ -1902,7 +2015,7 @@ impl StoreApp {
                 ui,
                 "faseela-store-search",
                 &mut self.search_query,
-                "ابحث عن التطبيقات والحزم…",
+                s().search_hint,
                 search_width,
                 tokens,
                 palette,
@@ -1921,7 +2034,7 @@ impl StoreApp {
                 action = Some(UiAction::SearchNow);
             }
             if self.search.loading {
-                let label = ar("جارٍ البحث…");
+                let label = tx(s().searching);
                 LoadingIndicator::new().label(&label).show(ui);
             }
         });
@@ -1937,6 +2050,10 @@ impl eframe::App for StoreApp {
         let ctx = ui.ctx().clone();
         self.settings.apply(&ctx);
         self.drain(&ctx);
+        // eframe autosaves on a frame after the interval; an idle store
+        // would otherwise never save a language/theme toggle until the
+        // next interaction or a clean exit.
+        ctx.request_repaint_after(Duration::from_secs(6));
 
         // Debounced search while typing (Enter searches immediately).
         if let Some(since) = self.search_debounce {
@@ -2006,8 +2123,15 @@ impl eframe::App for StoreApp {
         self.toasts.show(&ctx);
     }
 
+    /// Save settings/language promptly after a toggle, not just on a
+    /// clean exit (eframe's default interval is 30s).
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(SETTINGS_KEY, self.settings.encode());
+        storage.set_string(LANGUAGE_KEY, self.lang.code().to_string());
     }
 }
 
@@ -2023,9 +2147,31 @@ enum CardAction {
     Install,
 }
 
-/// Arabic display text: word order fixed for egui's shaper, letters logical.
-fn ar(logical: &str) -> String {
+/// The active language's string table.
+fn s() -> &'static i18n::Strings {
+    i18n::strings()
+}
+
+/// Display text in either language: word order fixed for egui's shaper,
+/// letters logical (a no-op reordering for plain English).
+fn tx(logical: &str) -> String {
     display_text(logical)
+}
+
+/// Substitute `{placeholder}` markers in a string-table template.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = template.to_string();
+    for (name, value) in values {
+        filled = filled.replace(&format!("{{{name}}}"), value);
+    }
+    filled
+}
+
+/// A `{count}` template with its singular form for a count of one
+/// (Arabic uses the same form, as before; English inflects).
+fn counted(one: &str, many: &str, count: usize) -> String {
+    let template = if count == 1 { one } else { many };
+    fill(template, &[("count", &count.to_string())])
 }
 
 /// Navigation rail width, Microsoft Store style (icon over label).
@@ -2205,7 +2351,7 @@ fn nav_item(
     ui.painter().text(
         pos2(rect.center().x, rect.min.y + 46.0),
         egui::Align2::CENTER_CENTER,
-        ar(label),
+        tx(label),
         egui::FontId::new(11.5, theme::semibold_family()),
         foreground,
     );
@@ -2264,7 +2410,7 @@ fn search_field(
             pos2(rect.max.x - 10.0, rect.max.y - 4.0),
         )
     };
-    let hint_text = ar(hint);
+    let hint_text = tx(hint);
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(edit_rect)
@@ -2404,7 +2550,7 @@ fn hero_banner(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(
-                RichText::new(ar("مجموعة مميزة"))
+                RichText::new(tx(s().featured_group))
                     .size(12.0)
                     .family(theme::semibold_family())
                     .color(mark::GOLD),
@@ -2423,14 +2569,18 @@ fn hero_banner(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
                     .color(with_alpha(Color32::WHITE, 220)),
             );
             ui.label(
-                RichText::new(ar(&format!("{count} حزمة في هذه المجموعة")))
-                    .small()
-                    .color(with_alpha(Color32::WHITE, 180)),
+                RichText::new(tx(&counted(
+                    s().group_package_count_one,
+                    s().group_package_count,
+                    count,
+                )))
+                .small()
+                .color(with_alpha(Color32::WHITE, 180)),
             );
             // Pin the action to the bottom of the text block.
             let spacer = (ui.available_height() - 42.0).max(14.0);
             ui.add_space(spacer);
-            if Button::new(ar("عرض المجموعة"))
+            if Button::new(tx(s().view_group))
                 .variant(ButtonVariant::Primary)
                 .size(ControlSize::Large)
                 .show(ui)
@@ -2456,8 +2606,8 @@ fn hero_placeholder(ui: &mut Ui, tokens: ThemeTokens, palette: Palette) {
     );
 }
 
-/// Category row header: big title at the reading start, "عرض الكل" at the
-/// trailing edge. Returns true when "عرض الكل" is clicked.
+/// Category row header: big title at the reading start, "see all" at the
+/// trailing edge. Returns true when "see all" is clicked.
 fn row_header(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
     let mut clicked = false;
     direction::horizontal(ui, |ui| {
@@ -2483,7 +2633,7 @@ fn row_header(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
             } else {
                 Icon::ChevronRight
             };
-            if Button::new(ar("عرض الكل"))
+            if Button::new(tx(s().view_all))
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
                 .icon_vector(chevron)
@@ -2586,15 +2736,15 @@ fn wrap_layout(ui: &Ui) -> Layout {
 }
 
 fn loading_row(ui: &mut Ui, label: &str) {
-    let label = ar(label);
+    let label = tx(label);
     LoadingIndicator::new().label(&label).show(ui);
 }
 
 /// Honest error state with a retry button. Returns true when retry is hit.
 fn error_state(ui: &mut Ui, title: &str, error: &NawaError) -> bool {
-    let title = ar(title);
-    let description = display_text(&error_detail(error));
-    let retry = ar("إعادة المحاولة");
+    let title = tx(title);
+    let description = display_text(&error_detail(error, i18n::current()));
+    let retry = tx(s().retry);
     // Boxed to the content width so EmptyState centers within it in RTL
     // instead of within the remaining-rect its vertical layout inherits.
     let width = ui.available_width();
@@ -2608,20 +2758,22 @@ fn error_state(ui: &mut Ui, title: &str, error: &NawaError) -> bool {
     })
 }
 
-/// User-facing error text: an Arabic wrapper saying what failed, then
+/// User-facing error text: a localized wrapper saying what failed, then
 /// nawa's own message, with its causes demoted to a secondary detail
 /// section. `error` is already human text (see `nawa::NawaError`) — the
 /// raw JSON error document never reaches this string.
-fn user_error(wrapper: &str, error: &NawaError) -> String {
-    format!("{wrapper}\n\n{}", error_detail(error))
+fn user_error(wrapper: &str, error: &NawaError, lang: Lang) -> String {
+    format!("{wrapper}\n\n{}", error_detail(error, lang))
 }
 
-/// nawa's message plus its causes as a secondary «التفاصيل» section, for
-/// surfaces whose Arabic wrapper is a separate title (error states).
-fn error_detail(error: &NawaError) -> String {
+/// nawa's message plus its causes as a secondary details section, for
+/// surfaces whose localized wrapper is a separate title (error states).
+/// The message and causes stay as nawa wrote them; only the heading is
+/// localized.
+fn error_detail(error: &NawaError, lang: Lang) -> String {
     let mut text = error.message().to_string();
     if !error.causes().is_empty() {
-        text.push_str("\n\nالتفاصيل:");
+        text.push_str(&format!("\n\n{}:", lang.strings().details));
         for cause in error.causes() {
             text.push_str(&format!("\n• {cause}"));
         }
@@ -2630,12 +2782,12 @@ fn error_detail(error: &NawaError) -> String {
 }
 
 fn empty_state(ui: &mut Ui, title: &str, description: &str, action: Option<&str>) {
-    let title = ar(title);
-    let description = ar(description);
+    let title = tx(title);
+    let description = tx(description);
     let mut state = EmptyState::new(&title).description(&description);
     let action_label;
     if let Some(action) = action {
-        action_label = ar(action);
+        action_label = tx(action);
         state = state.action(&action_label);
     }
     let width = ui.available_width();
@@ -2644,11 +2796,11 @@ fn empty_state(ui: &mut Ui, title: &str, description: &str, action: Option<&str>
     });
 }
 
-/// Label/value fact row, e.g. «الإصدار: 1.2-3».
+/// Label/value fact row, e.g. "Version: 1.2-3".
 fn info_row(ui: &mut Ui, label: &str, value: &str, tokens: ThemeTokens) {
     direction::horizontal(ui, |ui| {
         ui.label(
-            RichText::new(ar(&format!("{label}:")))
+            RichText::new(tx(&format!("{label}:")))
                 .family(theme::semibold_family())
                 .color(tokens.muted_text),
         );
@@ -2660,22 +2812,22 @@ fn version_rel(version: &impl Display, rel: &impl Display) -> String {
     format!("{version}-{rel}")
 }
 
-/// Human-readable size with Arabic units, logical order (for embedding in a
-/// sentence that is then passed through `display_text` as a whole).
+/// Human-readable size with localized units, logical order (for embedding
+/// in a sentence that is then passed through `display_text` as a whole).
 fn format_bytes_raw(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["بايت", "ك.ب", "م.ب", "ج.ب", "ت.ب"];
+    let units = i18n::current().units();
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    while value >= 1024.0 && unit < units.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
     if unit == 0 {
-        format!("{bytes} {}", UNITS[unit])
+        format!("{bytes} {}", units[unit])
     } else if (value.fract()).abs() < 0.05 {
-        format!("{value:.0} {}", UNITS[unit])
+        format!("{value:.0} {}", units[unit])
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{value:.1} {}", units[unit])
     }
 }
 
@@ -2716,36 +2868,36 @@ impl ReasonText for Option<String> {
     }
 }
 
-/// Arabic label (logical order) for a nawa install reason; unknown values
-/// pass through. Callers apply `display_text`/`ar` when rendering.
+/// Localized label (logical order) for a nawa install reason; unknown
+/// values pass through. Callers apply `display_text`/`ar` when rendering.
 fn reason_label(reason: &str) -> &str {
     match reason {
-        "explicit" => "مثبتة صراحةً",
-        "dependency" => "اعتمادية",
-        "group" => "ضمن مجموعة",
+        "explicit" => s().reason_explicit,
+        "dependency" => s().reason_dependency,
+        "group" => s().reason_group,
         other => other,
     }
 }
 
-/// Arabic label for a plan row's action; unknown values pass through.
+/// Localized label for a plan row's action; unknown values pass through.
 fn plan_action_label(action: &str) -> String {
     match action {
-        "install" => ar("تثبيت"),
-        "upgrade" => ar("تحديث"),
-        "remove" => ar("إزالة"),
+        "install" => tx(s().install),
+        "upgrade" => tx(s().upgrade),
+        "remove" => tx(s().remove),
         other => display_text(other),
     }
 }
 
 /// Mandatory + default + optional group packages, de-duplicated in order,
-/// each tagged with its Arabic kind label.
+/// each tagged with its localized kind label.
 fn group_packages(group: &Group) -> Vec<(String, &'static str)> {
     let mut seen = HashSet::new();
     let mut packages = Vec::new();
     for (names, kind) in [
-        (&group.mandatory, "أساسية"),
-        (&group.r#default, "افتراضية"),
-        (&group.optional, "اختيارية"),
+        (&group.mandatory, s().kind_mandatory),
+        (&group.r#default, s().kind_default),
+        (&group.optional, s().kind_optional),
     ] {
         for name in names {
             if seen.insert(name.clone()) {
@@ -2857,17 +3009,17 @@ fn fixed_card<R>(
     (response.clicked(), inner)
 }
 
-/// Bottom line of an app card: «مجاني» (or installed state) at the
+/// Bottom line of an app card: "Free" (or installed state) at the
 /// reading start, like Microsoft Store's price row — real state only,
 /// never an invented rating.
 fn card_price_line(ui: &mut Ui, installed: bool, tokens: ThemeTokens) {
     direction::horizontal(ui, |ui| {
         if installed {
-            let label = ar("مثبت");
+            let label = tx(s().installed_state);
             Badge::new(&label, BadgeTone::Success).show(ui);
         } else {
             ui.label(
-                RichText::new(ar("مجاني"))
+                RichText::new(tx(s().free))
                     .size(13.0)
                     .family(theme::semibold_family())
                     .color(tokens.text),
@@ -2919,13 +3071,17 @@ fn group_card(
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new(ar(&format!("{count} حزمة")))
-                .small()
-                .color(tokens.muted_text),
+            RichText::new(tx(&counted(
+                s().package_count_one,
+                s().package_count,
+                count,
+            )))
+            .small()
+            .color(tokens.muted_text),
         );
         let spacer = (ui.available_height() - 34.0).max(8.0);
         ui.add_space(spacer);
-        Button::new(ar("عرض الحزم"))
+        Button::new(tx(s().view_packages))
             .variant(ButtonVariant::Outline)
             .size(ControlSize::Small)
             .full_width()
@@ -2935,10 +3091,10 @@ fn group_card(
     clicked || button_clicked
 }
 
-/// Card primary action: «فتح» when installed, «تثبيت» otherwise.
+/// Card primary action: "Open" when installed, "Install" otherwise.
 fn card_action_button(ui: &mut Ui, installed: bool, busy: bool) -> CardAction {
     if installed {
-        if Button::new(ar("فتح"))
+        if Button::new(tx(s().open))
             .variant(ButtonVariant::Outline)
             .size(ControlSize::Small)
             .full_width()
@@ -2949,7 +3105,7 @@ fn card_action_button(ui: &mut Ui, installed: bool, busy: bool) -> CardAction {
         } else {
             CardAction::None
         }
-    } else if Button::new(ar("تثبيت"))
+    } else if Button::new(tx(s().install))
         .variant(ButtonVariant::Primary)
         .size(ControlSize::Small)
         .icon_vector(Icon::Download)
@@ -3088,7 +3244,10 @@ fn group_package_card(
                             .color(tokens.text),
                     );
                     ui.add_space(6.0);
-                    ui.label(RichText::new(ar(&format!("حزمة {kind}"))).color(tokens.muted_text));
+                    ui.label(
+                        RichText::new(tx(&fill(s().package_kind, &[("kind", kind)])))
+                            .color(tokens.muted_text),
+                    );
                     ui.add_space(12.0);
                     card_price_line(ui, installed, tokens);
                 });
@@ -3111,7 +3270,7 @@ fn group_package_card(
                 .color(tokens.text),
         );
         ui.label(
-            RichText::new(ar(&format!("حزمة {kind}")))
+            RichText::new(tx(&fill(s().package_kind, &[("kind", kind)])))
                 .small()
                 .color(tokens.muted_text),
         );
@@ -3120,7 +3279,7 @@ fn group_package_card(
         let spacer = (ui.available_height() - 34.0).max(12.0);
         ui.add_space(spacer);
         if installed {
-            if Button::new(ar("فتح"))
+            if Button::new(tx(s().open))
                 .variant(ButtonVariant::Outline)
                 .size(ControlSize::Small)
                 .full_width()
@@ -3131,7 +3290,7 @@ fn group_package_card(
             } else {
                 CardAction::None
             }
-        } else if Button::new(ar("تثبيت"))
+        } else if Button::new(tx(s().install))
             .variant(ButtonVariant::Primary)
             .size(ControlSize::Small)
             .icon_vector(Icon::Download)
@@ -3192,11 +3351,11 @@ fn installed_row(
                 );
             });
             if let Some(reason) = package.reason.reason_text() {
-                let label = ar(reason_label(reason));
+                let label = tx(reason_label(reason));
                 Badge::new(&label, BadgeTone::Neutral).show(ui);
             }
             ui.with_layout(direction::trailing(ui), |ui| {
-                if Button::new(ar("إزالة"))
+                if Button::new(tx(s().remove))
                     .variant(ButtonVariant::Destructive)
                     .size(ControlSize::Small)
                     .icon_vector(Icon::Trash)
@@ -3206,7 +3365,7 @@ fn installed_row(
                 {
                     action = CardAction::Install;
                 }
-                if Button::new(ar("فتح"))
+                if Button::new(tx(s().open))
                     .variant(ButtonVariant::Outline)
                     .size(ControlSize::Small)
                     .show(ui)
@@ -3222,7 +3381,7 @@ fn installed_row(
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{CARD_GAP, grid_columns, row_card_width};
+    use super::{CARD_GAP, Lang, error_detail, grid_columns, row_card_width, user_error};
 
     #[test]
     fn columns_follow_width_with_store_density() {
@@ -3262,7 +3421,7 @@ mod layout_tests {
             None,
             Some(1),
         );
-        let shown = user_error("فشل التثبيت.", &error);
+        let shown = user_error("فشل التثبيت.", &error, Lang::Arabic);
         assert!(shown.starts_with("فشل التثبيت."), "{shown}");
         assert!(shown.contains("install curl"), "{shown}");
         assert!(shown.contains("التفاصيل:"), "{shown}");
@@ -3280,7 +3439,7 @@ mod layout_tests {
 
         // Error states carry the Arabic wrapper as their title; the
         // detail under it is the same human text without the wrapper.
-        let detail = error_detail(&error);
+        let detail = error_detail(&error, Lang::Arabic);
         assert!(detail.starts_with("install curl"), "{detail}");
         assert!(!detail.contains('{'), "{detail}");
     }
@@ -3288,7 +3447,32 @@ mod layout_tests {
     #[test]
     fn user_error_without_causes_has_no_detail_section() {
         let error = crate::nawa::parse_error("pkexec: authorization failed\n", None, Some(126));
-        let shown = user_error("فشلت الإزالة.", &error);
+        let shown = user_error("فشلت الإزالة.", &error, Lang::Arabic);
         assert_eq!(shown, "فشلت الإزالة.\n\npkexec: authorization failed");
+    }
+
+    #[test]
+    fn user_error_wraps_nawa_message_in_english_without_raw_json() {
+        let error = crate::nawa::parse_error(
+            "{\"error\":{\"causes\":[\"disk full\"],\"message\":\"install curl\"},\"schema\":1}",
+            None,
+            Some(1),
+        );
+        let wrapper = format!("{}.", Lang::English.strings().install_failure);
+        let shown = user_error(&wrapper, &error, Lang::English);
+        assert!(shown.starts_with("Installation failed."), "{shown}");
+        assert!(shown.contains("install curl"), "{shown}");
+        assert!(shown.contains("Details:"), "{shown}");
+        assert!(shown.contains("disk full"), "{shown}");
+        for raw in [
+            "{",
+            "}",
+            "\"schema\"",
+            "\"error\"",
+            "\"causes\"",
+            "\"message\"",
+        ] {
+            assert!(!shown.contains(raw), "raw JSON {raw} leaked: {shown}");
+        }
     }
 }
