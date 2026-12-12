@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Faseela app icon">
+  <!-- Pharaonic app icon (approved 2026-11-28): gold minimal palm on lapis. -->
+  <rect width="128" height="128" rx="28" fill="#0F196C"/>
+  <g transform="translate(14 12) scale(0.833)" fill="#EBC156">
+    <circle cx="60" cy="15" r="6"/>
+    <g transform="translate(60 66)">
+      <path transform="rotate(-68)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+      <path transform="rotate(-40)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+      <path transform="rotate(-14)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+      <path transform="rotate(14)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+      <path transform="rotate(40)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+      <path transform="rotate(68)" d="M0 0 C-6 -14 -7 -30 0 -42 C7 -30 6 -14 0 0Z"/>
+    </g>
+    <path d="M56 66 C57 84 56 98 50 112 L70 112 C64 98 63 84 64 66Z"/>
+  </g>
+</svg>

@@ -1,0 +1,21 @@
+[package]
+name = "faseela-store"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Faseela Store — Arabic-first package store for Faseela, powered by nawa"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+faseela-ui = { git = "https://github.com/mrdevmohamed/faseela-ui", rev = "8f5dfad4c8d6d57ae05fcf4e0b395844d239d055" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.release]
+opt-level = 2
+strip = true
