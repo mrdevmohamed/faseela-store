@@ -4,6 +4,7 @@
 //! delegated to the `nawa` client module on background threads (see `app`).
 
 mod app;
+mod mark;
 mod nawa;
 
 use app::{CliArgs, Page, StoreApp};
@@ -11,10 +12,12 @@ use faseela_ui::{direction, egui, theme, theme::ThemePreset};
 
 fn main() -> eframe::Result<()> {
     let args = parse_args(std::env::args().skip(1).collect());
+    let size = args.size.unwrap_or((1180.0, 760.0));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([720.0, 520.0]),
+            .with_inner_size([size.0, size.1])
+            .with_min_inner_size([720.0, 520.0])
+            .with_icon(mark::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -69,11 +72,20 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
                 }
             }
             "--package" => args.package = value(&mut iter),
+            "--size" => {
+                if let Some(size) = value(&mut iter)
+                    && let Some((width, height)) = size.split_once('x')
+                    && let (Ok(width), Ok(height)) = (width.parse::<f32>(), height.parse::<f32>())
+                {
+                    args.size = Some((width, height));
+                }
+            }
             "--search" => args.search = value(&mut iter),
             "--help" | "-h" => {
                 println!(
                     "faseela-store [--page home|apps|installed|updates] \
-                     [--theme light|dark] [--package NAME] [--search TERM]"
+                     [--theme light|dark] [--package NAME] [--search TERM] \
+                     [--size WIDTHxHEIGHT]"
                 );
                 std::process::exit(0);
             }
