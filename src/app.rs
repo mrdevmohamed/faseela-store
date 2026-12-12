@@ -1,5 +1,13 @@
 //! Faseela Store user interface.
 //!
+//! The layout follows the Microsoft Store design language, adapted to
+//! Faseela: a navigation rail (mirrored in RTL), a prominent search box in
+//! the top bar, a featured hero banner, horizontal category rows of app
+//! cards on the home page, and an app detail page with a large icon,
+//! primary action, and an info table. Colors and fonts come from
+//! `faseela-ui` (macOS neutrals, IBM Plex); no ratings or screenshots are
+//! invented — where the catalog has no data yet, the UI says so.
+//!
 //! Arabic RTL is the primary interface. Every `nawa` call runs on a
 //! background thread and reports back over an `mpsc` channel that `ui()`
 //! drains each frame; workers clone the egui context and request a repaint
@@ -16,7 +24,7 @@ use std::{
 
 use faseela_ui::{
     direction,
-    egui::{self, Align, Layout, RichText, Sense, Ui, vec2},
+    egui::{self, Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2},
     prelude::*,
     text::display_text,
     theme,
@@ -32,11 +40,12 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(500);
 const MAX_ROWS: usize = 200;
 const MAX_GROUP_PACKAGES: usize = 300;
 
-/// Which shell section to open first (from `--page`).
+/// Which navigation-rail section to open first (from `--page`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Home,
+    Apps,
     Installed,
     Updates,
 }
@@ -45,8 +54,9 @@ impl Page {
     fn section_index(self) -> usize {
         match self {
             Page::Home => 0,
-            Page::Installed => 1,
-            Page::Updates => 2,
+            Page::Apps => 1,
+            Page::Installed => 2,
+            Page::Updates => 3,
         }
     }
 }
@@ -225,6 +235,10 @@ enum UiAction {
     RetryDetail,
     Plan(OwnAction, Vec<String>),
     SelectGroup(Option<usize>),
+    /// Open a group's full package grid in the Apps section ("عرض الكل").
+    OpenGroup(usize),
+    SelectSection(usize),
+    ToggleTheme,
     SearchNow,
     RetryGroups,
     RetrySearch,
@@ -235,7 +249,14 @@ enum UiAction {
 }
 
 pub struct StoreApp {
-    shell: ShellState,
+    /// Theme + direction, persisted through eframe storage. The store
+    /// draws its own Microsoft-Store-style navigation rail instead of
+    /// `faseela_ui::Shell`, whose sidebar footer is hardcoded English
+    /// ("Theme / Right to left") with no localization hook.
+    settings: AppSettings,
+    /// Selected navigation-rail section: 0 home, 1 apps, 2 installed,
+    /// 3 updates.
+    selected: usize,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     toasts: Toasts,
@@ -273,11 +294,10 @@ impl StoreApp {
         if let Some(theme) = args.theme {
             settings.theme = theme;
         }
-        let mut shell = ShellState::with_selected(args.page.section_index());
-        shell.settings = settings;
 
         let mut app = Self {
-            shell,
+            settings,
+            selected: args.page.section_index(),
             tx,
             rx,
             toasts: Toasts::new(),
@@ -360,6 +380,8 @@ impl StoreApp {
 
     fn do_search(&mut self, ctx: &egui::Context, term: String) {
         self.home_view = HomeView::Results;
+        self.selected = Page::Home.section_index();
+        self.detail = None;
         self.search.begin();
         self.search_requested = Some(term.clone());
         self.spawn(ctx, move |tx| {
@@ -372,7 +394,7 @@ impl StoreApp {
     fn open_detail(&mut self, ctx: &egui::Context, name: String) {
         self.detail = Some(Detail {
             name: name.clone(),
-            section: self.shell.selected,
+            section: self.selected,
             info: None,
             loading: true,
             error: None,
@@ -574,6 +596,25 @@ impl StoreApp {
                     None => HomeView::Overview,
                 };
             }
+            UiAction::OpenGroup(index) => {
+                self.home_view = HomeView::Group(index);
+                self.selected = Page::Apps.section_index();
+                self.detail = None;
+            }
+            UiAction::SelectSection(index) => {
+                self.selected = index;
+                self.detail = None;
+                if index == Page::Home.section_index() && self.home_view != HomeView::Results {
+                    self.home_view = HomeView::Overview;
+                }
+            }
+            UiAction::ToggleTheme => {
+                self.settings.theme = if self.settings.theme == ThemePreset::Light {
+                    ThemePreset::FaseelaDark
+                } else {
+                    ThemePreset::Light
+                };
+            }
             UiAction::SearchNow => {
                 self.search_debounce = None;
                 let term = self.search_query.trim().to_owned();
@@ -617,57 +658,21 @@ impl StoreApp {
             return;
         }
         match selected {
-            1 => self.installed_page(ui),
-            2 => self.updates_page(ui),
+            1 => self.apps_page(ui),
+            2 => self.installed_page(ui),
+            3 => self.updates_page(ui),
             _ => self.home_page(ui),
         }
     }
 
+    /// Microsoft-Store-style home: featured hero banner, then one
+    /// horizontal scrolling row of app cards per category. Search results
+    /// replace the whole page, like the real store.
     fn home_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
         let mut action: Option<UiAction> = None;
-
-        // Search row: field plus an explicit button; Enter also searches.
-        let field_width = (ui.available_width() - 150.0).clamp(200.0, 540.0);
-        let hint = ar("ابحث عن حزمة…");
-        direction::horizontal(ui, |ui| {
-            // Boxed to its field width: SearchField's internal vertical
-            // layout would otherwise pin it to the row's left edge in RTL
-            // and push the search button off-screen.
-            let response = start_column(ui, field_width, |ui| {
-                SearchField::new(&mut self.search_query)
-                    .hint(&hint)
-                    .width(field_width)
-                    .show(ui)
-            });
-            if response.changed() {
-                if self.search_query.trim().chars().count() >= 2 {
-                    self.search_debounce = Some(Instant::now());
-                } else {
-                    self.search_debounce = None;
-                    if self.search_query.trim().is_empty() && self.home_view == HomeView::Results {
-                        self.home_view = HomeView::Overview;
-                    }
-                }
-            }
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                action = Some(UiAction::SearchNow);
-            }
-            if Button::new(ar("بحث"))
-                .variant(ButtonVariant::Primary)
-                .icon_vector(Icon::Search)
-                .show(ui)
-                .clicked()
-            {
-                action = Some(UiAction::SearchNow);
-            }
-            if self.search.loading {
-                let label = ar("جارٍ البحث…");
-                LoadingIndicator::new().label(&label).show(ui);
-            }
-        });
-        ui.add_space(10.0);
 
         let groups = self.groups.data.take();
         let installed = self.installed.data.take();
@@ -683,113 +688,7 @@ impl StoreApp {
             .unwrap_or_default();
         let busy = self.busy();
 
-        // Category chips: الكل returns to the groups overview; a group chip
-        // lists that group's packages.
-        if let Some(groups) = &groups {
-            ui.with_layout(wrap_layout(ui), |ui| {
-                if Button::new(ar("الكل"))
-                    .variant(ButtonVariant::Outline)
-                    .size(ControlSize::Small)
-                    .selected(self.home_view == HomeView::Overview)
-                    .show(ui)
-                    .clicked()
-                {
-                    action = Some(UiAction::SelectGroup(None));
-                }
-                for (index, group) in groups.iter().enumerate() {
-                    if Button::new(display_text(&group.name))
-                        .variant(ButtonVariant::Outline)
-                        .size(ControlSize::Small)
-                        .selected(self.home_view == HomeView::Group(index))
-                        .show(ui)
-                        .clicked()
-                    {
-                        action = Some(UiAction::SelectGroup(Some(index)));
-                    }
-                }
-            });
-            ui.add_space(14.0);
-        }
-
         match self.home_view {
-            HomeView::Overview => {
-                ui.label(
-                    RichText::new(ar(
-                        "تصفّح المجموعات أو ابحث بالاسم عن أي حزمة في مستودع فاسيلا.",
-                    ))
-                    .color(tokens.muted_text),
-                );
-                ui.add_space(12.0);
-                if self.groups.loading && groups.is_none() {
-                    loading_row(ui, "جارٍ تحميل المجموعات…");
-                } else if let Some(error) = &self.groups.error {
-                    if error_state(ui, "تعذّر تحميل المجموعات", error) {
-                        action = Some(UiAction::RetryGroups);
-                    }
-                } else if let Some(groups) = &groups {
-                    if groups.is_empty() {
-                        empty_state(ui, "لا توجد مجموعات", "لم يُرجع nawa أي مجموعات حزم.", None);
-                    } else {
-                        ui.with_layout(wrap_layout(ui), |ui| {
-                            for (index, group) in groups.iter().enumerate() {
-                                if group_card(ui, group, tokens) {
-                                    action = Some(UiAction::SelectGroup(Some(index)));
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-            HomeView::Group(index) => {
-                if self.groups.loading && groups.is_none() {
-                    loading_row(ui, "جارٍ تحميل المجموعات…");
-                } else if let Some(error) = &self.groups.error {
-                    if error_state(ui, "تعذّر تحميل المجموعات", error) {
-                        action = Some(UiAction::RetryGroups);
-                    }
-                } else if let Some(group) = groups.as_ref().and_then(|groups| groups.get(index)) {
-                    let title = display_text(&group.name);
-                    let caption = display_text(&group.description);
-                    section_header(ui, &title, Some(&caption), tokens);
-                    ui.add_space(10.0);
-                    let packages = group_packages(group);
-                    if packages.is_empty() {
-                        empty_state(ui, "مجموعة فارغة", "لا تحتوي هذه المجموعة على حزم.", None);
-                    } else {
-                        let total = packages.len();
-                        ui.with_layout(wrap_layout(ui), |ui| {
-                            for (name, kind) in packages.iter().take(MAX_GROUP_PACKAGES) {
-                                let is_installed = installed_names.contains(name.as_str());
-                                match group_package_card(ui, name, kind, is_installed, busy, tokens)
-                                {
-                                    CardAction::Open => {
-                                        action = Some(UiAction::OpenDetail(name.clone()));
-                                    }
-                                    CardAction::Install => {
-                                        action = Some(UiAction::Plan(
-                                            OwnAction::Install,
-                                            vec![name.clone()],
-                                        ));
-                                    }
-                                    CardAction::None => {}
-                                }
-                            }
-                        });
-                        if total > MAX_GROUP_PACKAGES {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(ar(&format!(
-                                    "يُعرض أول {MAX_GROUP_PACKAGES} حزمة من {total}. استخدم البحث للوصول إلى الباقي."
-                                )))
-                                .small()
-                                .color(tokens.muted_text),
-                            );
-                        }
-                    }
-                } else {
-                    empty_state(ui, "المجموعة غير متاحة", "اختر مجموعة أخرى من الأعلى.", None);
-                }
-            }
             HomeView::Results => {
                 let term = self.search_requested.clone().unwrap_or_default();
                 let heading = if term.is_empty() {
@@ -797,13 +696,7 @@ impl StoreApp {
                 } else {
                     ar(&format!("نتائج البحث عن «{term}»"))
                 };
-                ui.label(
-                    RichText::new(heading)
-                        .size(16.0)
-                        .family(theme::semibold_family())
-                        .color(tokens.text),
-                );
-                ui.add_space(10.0);
+                page_title(ui, &heading, tokens);
                 if self.search.loading && results.is_none() {
                     loading_row(ui, "جارٍ البحث…");
                 } else if let Some(error) = &self.search.error {
@@ -817,7 +710,7 @@ impl StoreApp {
                         let total = results.len();
                         ui.with_layout(wrap_layout(ui), |ui| {
                             for result in results.iter().take(MAX_ROWS) {
-                                match search_card(ui, result, busy, tokens) {
+                                match search_card(ui, result, busy, tokens, palette) {
                                     CardAction::Open => {
                                         action = Some(UiAction::OpenDetail(result.name.clone()));
                                     }
@@ -844,6 +737,72 @@ impl StoreApp {
                     }
                 }
             }
+            _ => {
+                if self.groups.loading && groups.is_none() {
+                    hero_placeholder(ui, tokens, palette);
+                    ui.add_space(18.0);
+                    loading_row(ui, "جارٍ تحميل المجموعات…");
+                } else if let Some(error) = &self.groups.error {
+                    if error_state(ui, "تعذّر تحميل المجموعات", error) {
+                        action = Some(UiAction::RetryGroups);
+                    }
+                } else if let Some(groups) = &groups {
+                    if groups.is_empty() {
+                        empty_state(ui, "لا توجد مجموعات", "لم يُرجع nawa أي مجموعات حزم.", None);
+                    } else {
+                        // Featured hero: the first group, Microsoft Store
+                        // style — gradient artwork, big title, one action.
+                        if hero_banner(ui, &groups[0], tokens) {
+                            action = Some(UiAction::OpenGroup(0));
+                        }
+                        ui.add_space(26.0);
+                        for (index, group) in groups.iter().enumerate() {
+                            let packages = group_packages(group);
+                            if packages.is_empty() {
+                                continue;
+                            }
+                            if row_header(ui, group, tokens) {
+                                action = Some(UiAction::OpenGroup(index));
+                            }
+                            ui.add_space(10.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt(("faseela-store-row", &group.id))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    direction::horizontal(ui, |ui| {
+                                        for (name, kind) in packages.iter().take(14) {
+                                            let is_installed =
+                                                installed_names.contains(name.as_str());
+                                            match group_package_card(
+                                                ui,
+                                                name,
+                                                kind,
+                                                is_installed,
+                                                busy,
+                                                tokens,
+                                                palette,
+                                            ) {
+                                                CardAction::Open => {
+                                                    action =
+                                                        Some(UiAction::OpenDetail(name.clone()));
+                                                }
+                                                CardAction::Install => {
+                                                    action = Some(UiAction::Plan(
+                                                        OwnAction::Install,
+                                                        vec![name.clone()],
+                                                    ));
+                                                }
+                                                CardAction::None => {}
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                                });
+                            ui.add_space(24.0);
+                        }
+                    }
+                }
+            }
         }
 
         self.groups.data = groups;
@@ -854,12 +813,144 @@ impl StoreApp {
         }
     }
 
+    /// Apps section: category chips and a grid of category cards, or the
+    /// selected category's full package grid.
+    fn apps_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let mut action: Option<UiAction> = None;
+
+        let groups = self.groups.data.take();
+        let installed = self.installed.data.take();
+        let installed_names: HashSet<&str> = installed
+            .as_ref()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .map(|package| package.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let busy = self.busy();
+
+        if let Some(groups) = &groups {
+            ui.with_layout(wrap_layout(ui), |ui| {
+                if chip(
+                    ui,
+                    &ar("الكل"),
+                    self.home_view == HomeView::Overview,
+                    tokens,
+                ) {
+                    action = Some(UiAction::SelectGroup(None));
+                }
+                for (index, group) in groups.iter().enumerate() {
+                    if chip(
+                        ui,
+                        &display_text(&group.name),
+                        self.home_view == HomeView::Group(index),
+                        tokens,
+                    ) {
+                        action = Some(UiAction::SelectGroup(Some(index)));
+                    }
+                }
+            });
+            ui.add_space(18.0);
+        }
+
+        if self.groups.loading && groups.is_none() {
+            loading_row(ui, "جارٍ تحميل المجموعات…");
+        } else if let Some(error) = &self.groups.error {
+            if error_state(ui, "تعذّر تحميل المجموعات", error) {
+                action = Some(UiAction::RetryGroups);
+            }
+        } else if let Some(groups) = &groups {
+            match self.home_view {
+                HomeView::Group(index) => {
+                    if let Some(group) = groups.get(index) {
+                        let title = display_text(&group.name);
+                        let caption = display_text(&group.description);
+                        section_header(ui, &title, Some(&caption), tokens);
+                        ui.add_space(12.0);
+                        let packages = group_packages(group);
+                        if packages.is_empty() {
+                            empty_state(ui, "مجموعة فارغة", "لا تحتوي هذه المجموعة على حزم.", None);
+                        } else {
+                            let total = packages.len();
+                            ui.with_layout(wrap_layout(ui), |ui| {
+                                for (name, kind) in packages.iter().take(MAX_GROUP_PACKAGES) {
+                                    let is_installed = installed_names.contains(name.as_str());
+                                    match group_package_card(
+                                        ui,
+                                        name,
+                                        kind,
+                                        is_installed,
+                                        busy,
+                                        tokens,
+                                        palette,
+                                    ) {
+                                        CardAction::Open => {
+                                            action = Some(UiAction::OpenDetail(name.clone()));
+                                        }
+                                        CardAction::Install => {
+                                            action = Some(UiAction::Plan(
+                                                OwnAction::Install,
+                                                vec![name.clone()],
+                                            ));
+                                        }
+                                        CardAction::None => {}
+                                    }
+                                }
+                            });
+                            if total > MAX_GROUP_PACKAGES {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(ar(&format!(
+                                        "يُعرض أول {MAX_GROUP_PACKAGES} حزمة من {total}. استخدم البحث للوصول إلى الباقي."
+                                    )))
+                                    .small()
+                                    .color(tokens.muted_text),
+                                );
+                            }
+                        }
+                    } else {
+                        empty_state(ui, "المجموعة غير متاحة", "اختر مجموعة أخرى من الأعلى.", None);
+                    }
+                }
+                _ => {
+                    if groups.is_empty() {
+                        empty_state(ui, "لا توجد مجموعات", "لم يُرجع nawa أي مجموعات حزم.", None);
+                    } else {
+                        ui.with_layout(wrap_layout(ui), |ui| {
+                            for (index, group) in groups.iter().enumerate() {
+                                if group_card(ui, group, tokens, palette) {
+                                    action = Some(UiAction::SelectGroup(Some(index)));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        self.groups.data = groups;
+        self.installed.data = installed;
+        if let Some(action) = action {
+            self.apply(&ctx, action);
+        }
+    }
+
+    /// Microsoft-Store-style app page: header band with a large icon,
+    /// name, publisher/category line and the primary action; a
+    /// screenshots strip (honest placeholder until the catalog lands);
+    /// description; and an info table.
     fn detail_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
         let mut action: Option<UiAction> = None;
         let busy = self.busy();
-        let rtl = self.shell.settings.rtl;
+        let rtl = self.settings.rtl;
 
         let detail = self.detail.take().expect("detail_page without detail");
         let outdated = self.outdated.data.take();
@@ -882,7 +973,7 @@ impl StoreApp {
                 action = Some(UiAction::Back);
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         if detail.loading && detail.info.is_none() {
             loading_row(ui, "جارٍ تحميل معلومات الحزمة…");
@@ -891,143 +982,203 @@ impl StoreApp {
                 action = Some(UiAction::RetryDetail);
             }
         } else if let Some(info) = &detail.info {
-            full_width_card(ui, |ui| {
+            // Header band.
+            panel(ui, palette, |ui| {
                 direction::horizontal(ui, |ui| {
-                    package_icon(ui, 64.0, &info.name, tokens);
-                    let column_width = ui.available_width();
+                    package_icon(ui, 112.0, &info.name, tokens);
+                    ui.add_space(10.0);
+                    let column_width = (ui.available_width() - 230.0).clamp(200.0, 640.0);
                     start_column(ui, column_width, |ui| {
                         ui.label(
                             RichText::new(&info.name)
-                                .size(22.0)
+                                .size(30.0)
                                 .family(theme::semibold_family())
                                 .color(tokens.text),
                         );
-                        if !info.summary.trim().is_empty() {
+                        // Publisher/category line, Microsoft Store style.
+                        let mut line_parts: Vec<String> = Vec::new();
+                        if let Some(category) = &info.category {
+                            line_parts.push(category.clone());
+                        }
+                        line_parts.extend(info.license.iter().cloned());
+                        if !line_parts.is_empty() {
                             ui.label(
-                                RichText::new(display_text(&info.summary)).color(tokens.muted_text),
+                                RichText::new(display_text(&line_parts.join(" · ")))
+                                    .color(tokens.secondary),
                             );
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.with_layout(wrap_layout(ui), |ui| {
                             if info.installed {
                                 let label = ar("مثبتة");
                                 Badge::new(&label, BadgeTone::Success).show(ui);
                             } else {
-                                let label = ar("غير مثبتة");
+                                let label = ar("مجاني");
                                 Badge::new(&label, BadgeTone::Neutral).show(ui);
                             }
                             if update.is_some() {
                                 let label = ar("يوجد تحديث");
                                 Badge::new(&label, BadgeTone::Warning).show(ui);
                             }
-                            if let Some(category) = &info.category {
-                                Badge::new(category, BadgeTone::Neutral).show(ui);
+                            ui.label(
+                                RichText::new(version_rel(&info.version, &info.rel))
+                                    .small()
+                                    .color(tokens.muted_text),
+                            );
+                        });
+                    });
+                    // Primary action, trailing like the real store.
+                    ui.with_layout(direction::trailing(ui), |ui| {
+                        start_column(ui, 190.0, |ui| {
+                            if !info.installed {
+                                if Button::new(ar("تثبيت"))
+                                    .variant(ButtonVariant::Primary)
+                                    .size(ControlSize::Large)
+                                    .icon_vector(Icon::Download)
+                                    .enabled(!busy)
+                                    .full_width()
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    action = Some(UiAction::Plan(
+                                        OwnAction::Install,
+                                        vec![info.name.clone()],
+                                    ));
+                                }
+                            } else {
+                                if update.is_some()
+                                    && Button::new(ar("تحديث"))
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ControlSize::Large)
+                                        .icon_vector(Icon::Refresh)
+                                        .enabled(!busy)
+                                        .full_width()
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    action = Some(UiAction::Plan(
+                                        OwnAction::Upgrade,
+                                        vec![info.name.clone()],
+                                    ));
+                                }
+                                ui.add_space(8.0);
+                                if Button::new(ar("إزالة"))
+                                    .variant(ButtonVariant::Destructive)
+                                    .size(ControlSize::Large)
+                                    .icon_vector(Icon::Trash)
+                                    .enabled(!busy)
+                                    .full_width()
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    action = Some(UiAction::Plan(
+                                        OwnAction::Remove,
+                                        vec![info.name.clone()],
+                                    ));
+                                }
                             }
-                            for license in &info.license {
-                                Badge::new(license, BadgeTone::Neutral).show(ui);
+                            if let Some((plan_action, _)) = &self.plan_loading {
+                                ui.add_space(8.0);
+                                let label = ar(&format!("جارٍ إعداد خطة {}…", plan_action.verb()));
+                                LoadingIndicator::new().label(&label).show(ui);
                             }
                         });
                     });
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(22.0);
 
-            // Facts.
-            info_row(ui, "الإصدار", &version_rel(&info.version, &info.rel), tokens);
-            if let Some(installed_version) = &info.installed_version {
-                info_row(ui, "الإصدار المثبت", installed_version, tokens);
-            }
-            if let Some(update) = update {
-                info_row(
-                    ui,
-                    "التحديث المتاح",
-                    &version_rel(&update.available_version, &update.available_rel),
-                    tokens,
-                );
-            }
-            info_row(ui, "المعمارية", &info.arch, tokens);
-            if let Some(size) = info.installed_size {
-                info_row(ui, "الحجم بعد التثبيت", &format_bytes_raw(size), tokens);
-            }
-            if let Some(reason) = info.reason.reason_text() {
-                info_row(ui, "سبب التثبيت", reason_label(reason), tokens);
-            }
+            // Screenshots strip: tasteful placeholders, clearly labeled —
+            // real screenshots arrive with the catalog stage.
+            section_header(ui, &ar("لقطات الشاشة"), None, tokens);
             ui.add_space(10.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("faseela-store-screenshots")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    direction::horizontal(ui, |ui| {
+                        for index in 0..3 {
+                            screenshot_placeholder(ui, &info.name, index, tokens, palette);
+                            ui.add_space(6.0);
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(ar("لقطات الشاشة الحقيقية قادمة مع كتالوج المتجر."))
+                    .small()
+                    .color(tokens.muted_text),
+            );
+            ui.add_space(22.0);
 
-            // Actions.
-            direction::horizontal(ui, |ui| {
-                if !info.installed {
-                    if Button::new(ar("تثبيت"))
-                        .variant(ButtonVariant::Primary)
-                        .size(ControlSize::Large)
-                        .icon_vector(Icon::Download)
-                        .enabled(!busy)
-                        .show(ui)
-                        .clicked()
-                    {
-                        action = Some(UiAction::Plan(OwnAction::Install, vec![info.name.clone()]));
-                    }
-                } else {
-                    if update.is_some()
-                        && Button::new(ar("تحديث"))
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Large)
-                            .icon_vector(Icon::Refresh)
-                            .enabled(!busy)
-                            .show(ui)
-                            .clicked()
-                    {
-                        action = Some(UiAction::Plan(OwnAction::Upgrade, vec![info.name.clone()]));
-                    }
-                    if Button::new(ar("إزالة"))
-                        .variant(ButtonVariant::Destructive)
-                        .size(ControlSize::Large)
-                        .icon_vector(Icon::Trash)
-                        .enabled(!busy)
-                        .show(ui)
-                        .clicked()
-                    {
-                        action = Some(UiAction::Plan(OwnAction::Remove, vec![info.name.clone()]));
-                    }
+            // Description.
+            if !info.summary.trim().is_empty() {
+                section_header(ui, &ar("الوصف"), None, tokens);
+                ui.add_space(8.0);
+                let width = ui.available_width().min(820.0);
+                start_column(ui, width, |ui| {
+                    ui.label(
+                        RichText::new(display_text(&info.summary))
+                            .size(15.0)
+                            .color(tokens.text),
+                    );
+                });
+                ui.add_space(22.0);
+            }
+
+            // Info table.
+            section_header(ui, &ar("معلومات إضافية"), None, tokens);
+            ui.add_space(10.0);
+            panel(ui, palette, |ui| {
+                info_row(ui, "الإصدار", &version_rel(&info.version, &info.rel), tokens);
+                if let Some(installed_version) = &info.installed_version {
+                    info_row(ui, "الإصدار المثبت", installed_version, tokens);
                 }
-                if let Some((plan_action, _)) = &self.plan_loading {
-                    let label = ar(&format!("جارٍ إعداد خطة {}…", plan_action.verb()));
-                    LoadingIndicator::new().label(&label).show(ui);
+                if let Some(update) = update {
+                    info_row(
+                        ui,
+                        "التحديث المتاح",
+                        &version_rel(&update.available_version, &update.available_rel),
+                        tokens,
+                    );
+                }
+                info_row(ui, "المعمارية", &info.arch, tokens);
+                if let Some(category) = &info.category {
+                    info_row(ui, "التصنيف", category, tokens);
+                }
+                if !info.license.is_empty() {
+                    info_row(ui, "الترخيص", &info.license.join("، "), tokens);
+                }
+                if let Some(size) = info.installed_size {
+                    info_row(ui, "الحجم بعد التثبيت", &format_bytes_raw(size), tokens);
+                }
+                if let Some(reason) = info.reason.reason_text() {
+                    info_row(ui, "سبب التثبيت", reason_label(reason), tokens);
                 }
             });
-            ui.add_space(16.0);
+            ui.add_space(22.0);
 
             // Dependencies, clickable through to their own detail pages.
             if !info.depends_run.is_empty() {
                 let title = ar("يعتمد على");
                 section_header(ui, &title, None, tokens);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.with_layout(wrap_layout(ui), |ui| {
                     for dependency in &info.depends_run {
-                        if Button::new(dependency.clone())
-                            .variant(ButtonVariant::Outline)
-                            .size(ControlSize::Small)
-                            .show(ui)
-                            .clicked()
-                        {
+                        if chip(ui, dependency, false, tokens) {
                             action = Some(UiAction::OpenDetail(dependency.clone()));
                         }
                     }
                 });
-                ui.add_space(12.0);
+                ui.add_space(16.0);
             }
             if !info.depends_build.is_empty() {
                 let title = ar("اعتماديات البناء");
                 section_header(ui, &title, None, tokens);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.with_layout(wrap_layout(ui), |ui| {
                     for dependency in &info.depends_build {
-                        if Button::new(dependency.clone())
-                            .variant(ButtonVariant::Ghost)
-                            .size(ControlSize::Small)
-                            .show(ui)
-                            .clicked()
-                        {
+                        if chip(ui, dependency, false, tokens) {
                             action = Some(UiAction::OpenDetail(dependency.clone()));
                         }
                     }
@@ -1045,20 +1196,21 @@ impl StoreApp {
     fn installed_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
         let mut action: Option<UiAction> = None;
         let busy = self.busy();
 
         let field_width = (ui.available_width() - 190.0).clamp(200.0, 480.0);
-        let hint = ar("ابحث في الحزم المثبتة…");
         direction::horizontal(ui, |ui| {
-            // Boxed like the home search field, so the refresh button
-            // stays inside the content width in RTL.
-            start_column(ui, field_width, |ui| {
-                SearchField::new(&mut self.installed_filter)
-                    .hint(&hint)
-                    .width(field_width)
-                    .show(ui)
-            });
+            search_field(
+                ui,
+                "faseela-store-installed-filter",
+                &mut self.installed_filter,
+                "ابحث في الحزم المثبتة…",
+                field_width,
+                tokens,
+                palette,
+            );
             if Button::new(ar("تحديث القائمة"))
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Small)
@@ -1121,7 +1273,7 @@ impl StoreApp {
                 );
             } else {
                 for package in matching.iter().take(MAX_ROWS) {
-                    match installed_row(ui, package, busy, tokens) {
+                    match installed_row(ui, package, busy, tokens, palette) {
                         CardAction::Open => {
                             action = Some(UiAction::OpenDetail(package.name.clone()));
                         }
@@ -1157,6 +1309,7 @@ impl StoreApp {
     fn updates_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
         let mut action: Option<UiAction> = None;
         let busy = self.busy();
 
@@ -1264,8 +1417,10 @@ impl StoreApp {
                 ui.add_space(8.0);
                 for update in updates.iter().take(MAX_ROWS) {
                     let mut checked = self.selected_updates.contains(&update.name);
-                    full_width_card(ui, |ui| {
+                    panel(ui, palette, |ui| {
                         direction::horizontal(ui, |ui| {
+                            package_icon(ui, 44.0, &update.name, tokens);
+                            ui.add_space(4.0);
                             // Boxed to a name-sized width, reserving room
                             // for the version label: Checkbox allocates
                             // the full available width internally, which
@@ -1530,12 +1685,163 @@ impl StoreApp {
     }
 }
 
+impl StoreApp {
+    /// Microsoft-Store-style navigation rail: icon + label items with a
+    /// selected pill, mirrored to the reading-start side in RTL. Drawn by
+    /// the store itself because `faseela_ui::Shell`'s sidebar footer is
+    /// hardcoded English with no localization hook.
+    fn nav_rail(&mut self, ui: &mut Ui, height: f32) {
+        let tokens = theme::active_tokens(ui.ctx());
+        let palette = Palette::from_tokens(tokens);
+        let update_count = self
+            .outdated
+            .data
+            .as_ref()
+            .map_or(0, |updates| updates.len());
+        let sections: [(Icon, &str, usize); 4] = [
+            (Icon::App, "الرئيسية", 0),
+            (Icon::Folder, "التصنيفات", 0),
+            (Icon::List, "المكتبة", 0),
+            (Icon::Download, "التحديثات", update_count),
+        ];
+        let mut action: Option<UiAction> = None;
+
+        // Rail background, separated from the page like the real store.
+        let rail_rect = Rect::from_min_size(ui.cursor().min, vec2(RAIL_WIDTH, height));
+        ui.painter().rect_filled(rail_rect, 0.0, palette.rail);
+        let edge_x = if direction::is_rtl(ui) {
+            rail_rect.min.x + 1.0
+        } else {
+            rail_rect.max.x - 1.0
+        };
+        ui.painter().line_segment(
+            [pos2(edge_x, 0.0), pos2(edge_x, height)],
+            Stroke::new(1.5, tokens.border),
+        );
+
+        ui.allocate_ui_with_layout(
+            vec2(RAIL_WIDTH, height),
+            Layout::top_down(Align::Center),
+            |ui| {
+                ui.add_space(16.0);
+                // Store mark: gold-palm colors as a simple tile.
+                let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 11.0, Color32::from_rgb(0x0F, 0x19, 0x6C));
+                Icon::App.paint(
+                    ui.painter(),
+                    rect.shrink(11.0),
+                    Color32::from_rgb(0xEB, 0xC1, 0x56),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(ar("متجر فاسيلا"))
+                        .size(11.0)
+                        .family(theme::semibold_family())
+                        .color(tokens.text),
+                );
+                ui.add_space(20.0);
+                for (index, (icon, label, badge)) in sections.into_iter().enumerate() {
+                    if nav_item(
+                        ui,
+                        icon,
+                        label,
+                        badge,
+                        self.selected == index && self.detail.is_none(),
+                        tokens,
+                        palette,
+                    ) {
+                        action = Some(UiAction::SelectSection(index));
+                    }
+                    ui.add_space(4.0);
+                }
+                // Appearance toggle pinned near the bottom, Arabic-labeled
+                // (replaces the library shell's English footer).
+                let used = ui.cursor().min.y - rail_rect.min.y;
+                let spacer = (height - used - 96.0).max(8.0);
+                ui.add_space(spacer);
+                if nav_item(ui, Icon::Settings, "المظهر", 0, false, tokens, palette) {
+                    action = Some(UiAction::ToggleTheme);
+                }
+            },
+        );
+
+        if let Some(action) = action {
+            let ctx = ui.ctx().clone();
+            self.apply(&ctx, action);
+        }
+    }
+
+    /// Top bar: section title at the reading start, a prominent centered
+    /// search box like Microsoft Store, and a loading hint while searching.
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let mut action: Option<UiAction> = None;
+
+        let title = match self.selected {
+            1 => "التصنيفات",
+            2 => "المكتبة",
+            3 => "التحديثات",
+            _ => "الرئيسية",
+        };
+        direction::horizontal(ui, |ui| {
+            let title_width = 150.0;
+            start_column(ui, title_width, |ui| {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(ar(title))
+                        .size(20.0)
+                        .family(theme::semibold_family())
+                        .color(tokens.text),
+                );
+            });
+            let search_width = (ui.available_width() - 190.0).clamp(220.0, 560.0);
+            // Center the search box in the remaining space.
+            let offset = ((ui.available_width() - search_width) * 0.5).max(0.0);
+            ui.add_space(offset.min(120.0));
+            let response = search_field(
+                ui,
+                "faseela-store-search",
+                &mut self.search_query,
+                "ابحث عن التطبيقات والحزم…",
+                search_width,
+                tokens,
+                palette,
+            );
+            if response.changed() {
+                if self.search_query.trim().chars().count() >= 2 {
+                    self.search_debounce = Some(Instant::now());
+                } else {
+                    self.search_debounce = None;
+                    if self.search_query.trim().is_empty() && self.home_view == HomeView::Results {
+                        self.home_view = HomeView::Overview;
+                    }
+                }
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                action = Some(UiAction::SearchNow);
+            }
+            if self.search.loading {
+                let label = ar("جارٍ البحث…");
+                LoadingIndicator::new().label(&label).show(ui);
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply(&ctx, action);
+        }
+    }
+}
+
 impl eframe::App for StoreApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.settings.apply(&ctx);
         self.drain(&ctx);
 
-        // Debounced search while typing (Enter/button search immediately).
+        // Debounced search while typing (Enter searches immediately).
         if let Some(since) = self.search_debounce {
             let elapsed = since.elapsed();
             if elapsed >= SEARCH_DEBOUNCE {
@@ -1551,39 +1857,60 @@ impl eframe::App for StoreApp {
             }
         }
 
-        let home_label = ar("الرئيسية");
-        let installed_label = ar("المثبتة");
-        let updates_label = match &self.outdated.data {
-            Some(updates) if !updates.is_empty() => ar(&format!("التحديثات ({})", updates.len())),
-            _ => ar("التحديثات"),
-        };
-        let sections = [
-            ShellSection::new(&home_label).id("home").icon(Icon::App),
-            ShellSection::new(&installed_label)
-                .id("installed")
-                .icon(Icon::List),
-            ShellSection::new(&updates_label)
-                .id("updates")
-                .icon(Icon::Refresh),
-        ];
-        let title = ar("متجر فاسيلا");
-        let subtitle = ar("حزم فاسيلا عبر nawa");
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let available = ui.available_size();
+        ui.painter().rect_filled(ui.max_rect(), 0.0, palette.page);
+        ui.set_min_size(available);
 
-        // Take the shell state out so the content closure can borrow the app.
-        let mut shell = std::mem::take(&mut self.shell);
-        Shell::new(&title, &sections)
-            .subtitle(&subtitle)
-            .show(ui, &mut shell, |ui, selected| {
-                self.content(ui, selected);
-            });
-        self.shell = shell;
+        direction::horizontal(ui, |ui| {
+            self.nav_rail(ui, available.y);
+            let content_width = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(
+                vec2(content_width, available.y),
+                Layout::top_down(direction::start_align(ui)),
+                |ui| {
+                    ui.add_space(14.0);
+                    // Horizontal page padding, Microsoft Store style.
+                    direction::horizontal(ui, |ui| {
+                        ui.add_space(24.0);
+                        let inner_width = (ui.available_width() - 24.0).max(0.0);
+                        start_column(ui, inner_width, |ui| {
+                            self.top_bar(ui);
+                        });
+                    });
+                    ui.add_space(16.0);
+                    let remaining = ui.available_height().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(content_width, remaining),
+                        Layout::top_down(direction::start_align(ui)),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("faseela-store-content")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    direction::horizontal(ui, |ui| {
+                                        ui.add_space(24.0);
+                                        let inner_width = (ui.available_width() - 24.0).max(0.0);
+                                        start_column(ui, inner_width, |ui| {
+                                            let selected = self.selected;
+                                            self.content(ui, selected);
+                                            ui.add_space(32.0);
+                                        });
+                                    });
+                                });
+                        },
+                    );
+                },
+            );
+        });
 
         self.dialogs(&ctx);
         self.toasts.show(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(SETTINGS_KEY, self.shell.settings.encode());
+        storage.set_string(SETTINGS_KEY, self.settings.encode());
     }
 }
 
@@ -1602,6 +1929,449 @@ enum CardAction {
 /// Arabic display text: word order fixed for egui's shaper, letters logical.
 fn ar(logical: &str) -> String {
     display_text(logical)
+}
+
+/// Navigation rail width, Microsoft Store style (icon over label).
+const RAIL_WIDTH: f32 = 96.0;
+
+/// Microsoft-Store surface palette derived from the faseela-ui tokens:
+/// light themes get a light-grey page with white cards, dark themes a
+/// near-black page with raised grey cards — exactly how the real store
+/// separates page and card in each mode.
+#[derive(Clone, Copy)]
+struct Palette {
+    page: Color32,
+    rail: Color32,
+    card: Color32,
+    card_hover: Color32,
+    input: Color32,
+}
+
+impl Palette {
+    fn from_tokens(tokens: ThemeTokens) -> Self {
+        if luminance(tokens.background) > 0.5 {
+            Self {
+                page: tokens.surface,
+                rail: tokens.background,
+                card: tokens.elevated_surface,
+                card_hover: tokens.background,
+                input: tokens.elevated_surface,
+            }
+        } else {
+            Self {
+                page: tokens.background,
+                rail: tokens.surface,
+                card: tokens.surface,
+                card_hover: tokens.elevated_surface,
+                input: tokens.elevated_surface,
+            }
+        }
+    }
+}
+
+fn luminance(color: Color32) -> f32 {
+    (0.299 * f32::from(color.r()) + 0.587 * f32::from(color.g()) + 0.114 * f32::from(color.b()))
+        / 255.0
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t) as u8;
+    Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Two-stop horizontal gradient with rounded corners (reading direction
+/// aware: `start` paints at the reading-start edge). Built as a triangle
+/// fan around the rounded perimeter, colored by x position.
+fn paint_gradient(ui: &Ui, rect: Rect, radius: f32, start: Color32, end: Color32) {
+    let rtl = direction::is_rtl(ui);
+    let color_at = |x: f32| {
+        let t = if rect.width() > 0.0 {
+            ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if rtl {
+            mix(end, start, t)
+        } else {
+            mix(start, end, t)
+        }
+    };
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let corners = [
+        (pos2(rect.max.x - r, rect.min.y + r), -90.0_f32),
+        (pos2(rect.max.x - r, rect.max.y - r), 0.0),
+        (pos2(rect.min.x + r, rect.max.y - r), 90.0),
+        (pos2(rect.min.x + r, rect.min.y + r), 180.0),
+    ];
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), color_at(rect.center().x));
+    let mut perimeter = Vec::new();
+    for (center, start_deg) in corners {
+        for step in 0..=6 {
+            let angle = (start_deg + step as f32 * 15.0).to_radians();
+            perimeter.push(pos2(center.x + r * angle.cos(), center.y + r * angle.sin()));
+        }
+    }
+    for point in &perimeter {
+        mesh.colored_vertex(*point, color_at(point.x));
+    }
+    for i in 0..perimeter.len() {
+        let a = 1 + i as u32;
+        let b = 1 + ((i + 1) % perimeter.len()) as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// One navigation-rail item: icon over label, selected pill, optional
+/// count badge. Returns true when clicked.
+fn nav_item(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    badge: usize,
+    selected: bool,
+    tokens: ThemeTokens,
+    palette: Palette,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(RAIL_WIDTH - 16.0, 62.0), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if selected {
+        mix(palette.rail, tokens.primary, 0.16)
+    } else if response.hovered() {
+        palette.card_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    if selected {
+        // Accent bar on the reading-start edge, like Microsoft Store.
+        let bar = if direction::is_rtl(ui) {
+            Rect::from_min_size(
+                pos2(rect.max.x - 3.0, rect.center().y - 12.0),
+                vec2(3.0, 24.0),
+            )
+        } else {
+            Rect::from_min_size(pos2(rect.min.x, rect.center().y - 12.0), vec2(3.0, 24.0))
+        };
+        ui.painter().rect_filled(bar, 1.5, tokens.primary);
+    }
+    let foreground = if selected {
+        tokens.text
+    } else {
+        tokens.muted_text
+    };
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.center().x, rect.min.y + 22.0), vec2(22.0, 22.0));
+    icon.paint(ui.painter(), icon_rect, foreground);
+    if badge > 0 {
+        let center = pos2(rect.center().x + 16.0, rect.min.y + 13.0);
+        ui.painter().circle_filled(center, 9.0, tokens.primary);
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            badge.to_string(),
+            egui::FontId::proportional(10.0),
+            tokens.on_primary,
+        );
+    }
+    ui.painter().text(
+        pos2(rect.center().x, rect.min.y + 46.0),
+        egui::Align2::CENTER_CENTER,
+        ar(label),
+        egui::FontId::new(11.5, theme::semibold_family()),
+        foreground,
+    );
+    response.clicked()
+}
+
+/// Prominent rounded search box with a painted magnifier icon.
+///
+/// Replaces faseela-ui's `SearchField`, whose leading "⌕" glyph is missing
+/// from IBM Plex and rendered as a tofu box.
+fn search_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    tokens: ThemeTokens,
+    palette: Palette,
+) -> egui::Response {
+    let height = 40.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let focused = ui.memory(|memory| memory.has_focus(egui::Id::unique(id_salt)));
+    ui.painter().rect(
+        rect,
+        8.0,
+        palette.input,
+        Stroke::new(
+            if focused { 1.5 } else { 1.0 },
+            if focused {
+                tokens.primary
+            } else {
+                tokens.control_border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let rtl = direction::is_rtl(ui);
+    let icon_center = if rtl {
+        pos2(rect.max.x - 20.0, rect.center().y)
+    } else {
+        pos2(rect.min.x + 20.0, rect.center().y)
+    };
+    Icon::Search.paint(
+        ui.painter(),
+        Rect::from_center_size(icon_center, vec2(17.0, 17.0)),
+        tokens.muted_text,
+    );
+    let edit_rect = if rtl {
+        Rect::from_min_max(
+            pos2(rect.min.x + 10.0, rect.min.y + 4.0),
+            pos2(rect.max.x - 36.0, rect.max.y - 4.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(rect.min.x + 36.0, rect.min.y + 4.0),
+            pos2(rect.max.x - 10.0, rect.max.y - 4.0),
+        )
+    };
+    let hint_text = ar(hint);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(direction::row(ui)),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(egui::Id::unique(id_salt))
+                    .frame(egui::Frame::NONE)
+                    .align(if rtl {
+                        egui::Align2::RIGHT_CENTER
+                    } else {
+                        egui::Align2::LEFT_CENTER
+                    })
+                    .hint_text(RichText::new(hint_text).color(tokens.muted_text))
+                    .desired_width(edit_rect.width()),
+            )
+        },
+    )
+    .inner
+}
+
+/// Large page title, Microsoft Store style.
+fn page_title(ui: &mut Ui, title: &str, tokens: ThemeTokens) {
+    let width = ui.available_width();
+    start_column(ui, width, |ui| {
+        ui.label(
+            RichText::new(title)
+                .size(26.0)
+                .family(theme::semibold_family())
+                .color(tokens.text),
+        );
+    });
+    ui.add_space(14.0);
+}
+
+/// Pill chip (category filter / dependency), selected = filled accent.
+fn chip(ui: &mut Ui, label: &str, selected: bool, _tokens: ThemeTokens) -> bool {
+    Button::new(label.to_owned())
+        .variant(if selected {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Outline
+        })
+        .size(ControlSize::Small)
+        .show(ui)
+        .clicked()
+}
+
+/// Full-width white/raised panel with rounded corners and a soft border —
+/// the Microsoft Store card surface for rows and detail sections.
+fn panel<R>(ui: &mut Ui, palette: Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let tokens = theme::active_tokens(ui.ctx());
+    egui::Frame::new()
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Featured hero banner: gradient artwork, eyebrow, big title, short
+/// line, and one action button. Returns true when the action is clicked.
+fn hero_banner(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
+    let width = ui.available_width();
+    let height = 238.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    // Deep lapis into the theme primary: Faseela brand over macOS neutrals.
+    let lapis = Color32::from_rgb(0x0F, 0x19, 0x6C);
+    let scoped = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    paint_gradient(&scoped, rect, 16.0, lapis, mix(tokens.primary, lapis, 0.25));
+    // Decorative soft circles, like store hero artwork.
+    let gold = Color32::from_rgb(0xEB, 0xC1, 0x56);
+    for (offset, radius, alpha) in [(0.78, 150.0, 26), (0.92, 96.0, 34), (0.64, 62.0, 20)] {
+        let center = pos2(
+            rect.min.x + rect.width() * offset,
+            rect.min.y + rect.height() * 0.28,
+        );
+        painter.circle_filled(center, radius, with_alpha(gold, alpha));
+    }
+    painter.rect_stroke(
+        rect,
+        16.0,
+        Stroke::new(1.0, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let count = group.mandatory.len() + group.r#default.len() + group.optional.len();
+    let mut clicked = false;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(30.0, 26.0)))
+            .layout(Layout::top_down(direction::start_align(ui))),
+        |ui| {
+            ui.label(
+                RichText::new(ar("مجموعة مميزة"))
+                    .size(12.0)
+                    .family(theme::semibold_family())
+                    .color(gold),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(display_text(&group.name))
+                    .size(34.0)
+                    .family(theme::semibold_family())
+                    .color(Color32::WHITE),
+            );
+            ui.add_space(6.0);
+            let width = ui.available_width().min(560.0);
+            start_column(ui, width, |ui| {
+                ui.label(
+                    RichText::new(display_text(&group.description))
+                        .size(15.0)
+                        .color(with_alpha(Color32::WHITE, 220)),
+                );
+                ui.label(
+                    RichText::new(ar(&format!("{count} حزمة في هذه المجموعة")))
+                        .small()
+                        .color(with_alpha(Color32::WHITE, 180)),
+                );
+            });
+            ui.add_space(16.0);
+            if Button::new(ar("عرض المجموعة"))
+                .variant(ButtonVariant::Primary)
+                .size(ControlSize::Large)
+                .show(ui)
+                .clicked()
+            {
+                clicked = true;
+            }
+        },
+    );
+    clicked
+}
+
+/// Hero-shaped placeholder while groups load (no invented featured app).
+fn hero_placeholder(ui: &mut Ui, tokens: ThemeTokens, palette: Palette) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 238.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        16.0,
+        palette.card,
+        Stroke::new(1.0, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Category row header: big title at the reading start, "عرض الكل" at the
+/// trailing edge. Returns true when "عرض الكل" is clicked.
+fn row_header(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
+    let mut clicked = false;
+    direction::horizontal(ui, |ui| {
+        let column_width = (ui.available_width() - 130.0).clamp(160.0, 700.0);
+        start_column(ui, column_width, |ui| {
+            ui.label(
+                RichText::new(display_text(&group.name))
+                    .size(20.0)
+                    .family(theme::semibold_family())
+                    .color(tokens.text),
+            );
+            if !group.description.trim().is_empty() {
+                ui.label(
+                    RichText::new(display_text(&group.description))
+                        .small()
+                        .color(tokens.muted_text),
+                );
+            }
+        });
+        ui.with_layout(direction::trailing(ui), |ui| {
+            let chevron = if direction::is_rtl(ui) {
+                Icon::ChevronLeft
+            } else {
+                Icon::ChevronRight
+            };
+            if Button::new(ar("عرض الكل"))
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .icon_vector(chevron)
+                .show(ui)
+                .clicked()
+            {
+                clicked = true;
+            }
+        });
+    });
+    clicked
+}
+
+/// One screenshot-strip placeholder tile: gradient artwork with the app
+/// tile centered. Clearly a placeholder, never a fake screenshot.
+fn screenshot_placeholder(
+    ui: &mut Ui,
+    name: &str,
+    index: usize,
+    tokens: ThemeTokens,
+    palette: Palette,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(340.0, 196.0), Sense::hover());
+    let (fill, _) = icon_colors(name, tokens);
+    let scoped = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    paint_gradient(
+        &scoped,
+        rect,
+        12.0,
+        mix(palette.card, fill, 0.16 + 0.08 * index as f32),
+        mix(palette.card, fill, 0.34 + 0.08 * index as f32),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center();
+    let tile = Rect::from_center_size(center, vec2(64.0, 64.0));
+    ui.painter().rect_filled(tile, 15.0, fill);
+    Icon::Image.paint(ui.painter(), tile.shrink(16.0), Color32::WHITE);
 }
 
 /// A bounded, direction-aware column allocated at the current cursor.
@@ -1630,21 +2400,6 @@ fn start_column<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R
     .inner
 }
 
-/// A card stretched to the full content width.
-///
-/// A bare `Card` shrink-wraps its contents, so a row whose contents are
-/// now correctly bounded (see [`start_column`]) would collapse to a
-/// narrow card at the reading start instead of spanning the content
-/// width like the installed rows do.
-fn full_width_card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Card::new()
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
-}
-
 /// Section title (plus optional caption) aligned to the reading start.
 ///
 /// `SectionHeader` renders through `ui.vertical` (`Align::Min`), which
@@ -1655,7 +2410,7 @@ fn section_header(ui: &mut Ui, title: &str, caption: Option<&str>, tokens: Theme
     start_column(ui, width, |ui| {
         ui.label(
             RichText::new(title)
-                .strong()
+                .size(19.0)
                 .family(theme::semibold_family())
                 .color(tokens.text),
         );
@@ -1824,8 +2579,8 @@ fn group_packages(group: &Group) -> Vec<(String, &'static str)> {
     packages
 }
 
-/// Colored rounded-square placeholder icon, tinted deterministically by name.
-fn package_icon(ui: &mut Ui, size: f32, name: &str, tokens: ThemeTokens) {
+/// Deterministic tile colors for a package name.
+fn icon_colors(name: &str, tokens: ThemeTokens) -> (Color32, Color32) {
     let palette = [
         (tokens.primary, tokens.on_primary),
         (tokens.secondary, tokens.on_secondary),
@@ -1836,65 +2591,140 @@ fn package_icon(ui: &mut Ui, size: f32, name: &str, tokens: ThemeTokens) {
     let hash = name
         .bytes()
         .fold(0usize, |acc, byte| acc.wrapping_mul(31) + byte as usize);
-    let (fill, foreground) = palette[hash % palette.len()];
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    ui.painter().rect_filled(rect, size * 0.24, fill);
-    Icon::App.paint(ui.painter(), rect.shrink(size * 0.22), foreground);
+    palette[hash % palette.len()]
 }
 
-/// Fixed-size clickable card frame. The card surface is allocated first so
-/// buttons drawn inside it (registered later) win their own clicks, while
-/// clicks elsewhere on the card open the package.
+/// Colored rounded-square app tile with the package's initial, the way
+/// store cards show an app icon before real catalog icons exist.
+fn package_icon(ui: &mut Ui, size: f32, name: &str, tokens: ThemeTokens) {
+    let (fill, foreground) = icon_colors(name, tokens);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    // Soft gradient tile instead of a flat square.
+    let scoped = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    paint_gradient(
+        &scoped,
+        rect,
+        size * 0.24,
+        mix(fill, Color32::WHITE, 0.18),
+        fill,
+    );
+    ui.painter().rect_stroke(
+        rect,
+        size * 0.24,
+        Stroke::new(1.0, with_alpha(Color32::BLACK, 18)),
+        egui::StrokeKind::Inside,
+    );
+    let initial = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::new(size * 0.44, theme::semibold_family()),
+        foreground,
+    );
+}
+
+/// Fixed-size clickable Microsoft-Store card: white/raised surface,
+/// rounded corners, soft border, and hover elevation (shadow + lighter
+/// fill). The surface is allocated first so buttons drawn inside it win
+/// their own clicks, while clicks elsewhere open the package.
 fn fixed_card<R>(
     ui: &mut Ui,
     width: f32,
     height: f32,
+    tokens: ThemeTokens,
+    palette: Palette,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (bool, R) {
     let align = direction::start_align(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        // Hover elevation shadow.
+        let shadow = rect.translate(vec2(0.0, 4.0));
+        ui.painter()
+            .rect_filled(shadow, 12.0, with_alpha(Color32::BLACK, 36));
     }
-    let inner = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::top_down(align)),
-            |ui| {
-                ui.set_clip_rect(rect);
-                Card::new()
-                    .show(ui, |ui| {
-                        ui.set_width(width - 28.0);
-                        ui.set_min_height(height - 28.0);
-                        add(ui)
-                    })
-                    .inner
-            },
-        )
-        .inner;
+    let fill = if response.hovered() {
+        palette.card_hover
+    } else {
+        palette.card
+    };
+    ui.painter().rect(
+        rect,
+        12.0,
+        fill,
+        Stroke::new(1.0, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+    // A detached child Ui: scope_builder would advance the parent
+    // layout cursor a second time and stagger wrapped grid rows.
+    let mut child = egui::Ui::new(
+        ui.ctx().clone(),
+        ui.scope_id()
+            .with(("faseela-store-card", rect.min.x as i32, rect.min.y as i32)),
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink(16.0))
+            .layout(Layout::top_down(align)),
+    );
+    child.set_clip_rect(rect);
+    child.set_width(width - 32.0);
+    // Explicit add_space calls provide the rhythm; default item spacing
+    // would push content past the fixed height.
+    child.spacing_mut().item_spacing.y = 0.0;
+    let inner = add(&mut child);
     (response.clicked(), inner)
 }
 
-/// Group overview card. Returns true when clicked.
-fn group_card(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
+/// Bottom line of an app card: «مجاني» (or installed state) at the
+/// reading start, like Microsoft Store's price row — real state only,
+/// never an invented rating.
+fn card_price_line(ui: &mut Ui, installed: bool, tokens: ThemeTokens) {
+    direction::horizontal(ui, |ui| {
+        if installed {
+            let label = ar("مثبت");
+            Badge::new(&label, BadgeTone::Success).show(ui);
+        } else {
+            ui.label(
+                RichText::new(ar("مجاني"))
+                    .size(13.0)
+                    .family(theme::semibold_family())
+                    .color(tokens.text),
+            );
+        }
+    });
+}
+
+/// Category card for the Apps grid. Returns true when clicked.
+fn group_card(ui: &mut Ui, group: &Group, tokens: ThemeTokens, palette: Palette) -> bool {
     let count = group.mandatory.len() + group.r#default.len() + group.optional.len();
-    let (clicked, button_clicked) = fixed_card(ui, 250.0, 184.0, |ui| {
+    let (clicked, button_clicked) = fixed_card(ui, 246.0, 196.0, tokens, palette, |ui| {
         direction::horizontal(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 10.0, tokens.elevated_surface);
-            Icon::Folder.paint(ui.painter(), rect.shrink(10.0), tokens.primary);
+            let (rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+            let scoped = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            paint_gradient(
+                &scoped,
+                rect,
+                13.0,
+                mix(tokens.primary, Color32::WHITE, 0.22),
+                tokens.primary,
+            );
+            Icon::Folder.paint(ui.painter(), rect.shrink(13.0), tokens.on_primary);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(display_text(&truncate(&group.name, 26)))
-                    .size(15.0)
+                    .size(16.0)
                     .family(theme::semibold_family())
                     .color(tokens.text),
             );
         });
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), 36.0),
+            vec2(ui.available_width(), 30.0),
             Layout::top_down(direction::start_align(ui)),
             |ui| {
                 ui.label(
@@ -1904,7 +2734,7 @@ fn group_card(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
                 );
             },
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new(ar(&format!("{count} حزمة")))
                 .small()
@@ -1921,59 +2751,48 @@ fn group_card(ui: &mut Ui, group: &Group, tokens: ThemeTokens) -> bool {
     clicked || button_clicked
 }
 
-/// Search-result card: icon, name, summary, version, installed badge, and a
-/// تثبيت/فتح button. Card click opens the detail page.
-fn search_card(ui: &mut Ui, result: &SearchResult, busy: bool, tokens: ThemeTokens) -> CardAction {
-    let (clicked, button) = fixed_card(ui, 250.0, 196.0, |ui| {
-        direction::horizontal(ui, |ui| {
-            package_icon(ui, 44.0, &result.name, tokens);
-            let column_width = ui.available_width();
-            start_column(ui, column_width, |ui| {
-                ui.label(
-                    RichText::new(truncate(&result.name, 24))
-                        .size(15.0)
-                        .family(theme::semibold_family())
-                        .color(tokens.text),
-                );
-                ui.label(
-                    RichText::new(version_rel(&result.version, &result.rel))
-                        .small()
-                        .color(tokens.muted_text),
-                );
-            });
-        });
-        ui.add_space(8.0);
+/// Search-result app card, Microsoft Store style: icon tile, name,
+/// category/summary line, version, price/state line, action button.
+fn search_card(
+    ui: &mut Ui,
+    result: &SearchResult,
+    busy: bool,
+    tokens: ThemeTokens,
+    palette: Palette,
+) -> CardAction {
+    let (clicked, button) = fixed_card(ui, 232.0, 252.0, tokens, palette, |ui| {
+        package_icon(ui, 58.0, &result.name, tokens);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(truncate(&result.name, 24))
+                .size(15.5)
+                .family(theme::semibold_family())
+                .color(tokens.text),
+        );
         ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), 36.0),
+            vec2(ui.available_width(), 30.0),
             Layout::top_down(direction::start_align(ui)),
             |ui| {
+                let line = if result.summary.trim().is_empty() {
+                    result.category.clone().unwrap_or_default()
+                } else {
+                    truncate(&result.summary, 72)
+                };
                 ui.label(
-                    RichText::new(display_text(&truncate(&result.summary, 90)))
+                    RichText::new(display_text(&line))
                         .small()
                         .color(tokens.muted_text),
                 );
             },
         );
-        ui.add_space(6.0);
-        ui.with_layout(wrap_layout(ui), |ui| {
-            if result.installed {
-                let label = ar("مثبت");
-                Badge::new(&label, BadgeTone::Success).show(ui);
-            }
-            if let Some(category) = &result.category {
-                Badge::new(category, BadgeTone::Neutral).show(ui);
-            }
-            if let Some(installed_version) = &result.installed_version
-                && result.installed
-            {
-                ui.label(
-                    RichText::new(ar(&format!("المثبت {installed_version}")))
-                        .small()
-                        .color(tokens.muted_text),
-                );
-            }
-        });
+        ui.label(
+            RichText::new(version_rel(&result.version, &result.rel))
+                .small()
+                .color(tokens.muted_text),
+        );
         ui.add_space(8.0);
+        card_price_line(ui, result.installed, tokens);
+        ui.add_space(10.0);
         if result.installed {
             if Button::new(ar("فتح"))
                 .variant(ButtonVariant::Outline)
@@ -2006,7 +2825,8 @@ fn search_card(ui: &mut Ui, result: &SearchResult, busy: bool, tokens: ThemeToke
     }
 }
 
-/// Group package card without info: name, kind, installed state, action.
+/// Category-row app card without summary data: icon tile, name, kind,
+/// price/state line, action button.
 fn group_package_card(
     ui: &mut Ui,
     name: &str,
@@ -2014,27 +2834,25 @@ fn group_package_card(
     installed: bool,
     busy: bool,
     tokens: ThemeTokens,
+    palette: Palette,
 ) -> CardAction {
-    let (clicked, button) = fixed_card(ui, 250.0, 156.0, |ui| {
-        direction::horizontal(ui, |ui| {
-            package_icon(ui, 40.0, name, tokens);
-            ui.label(
-                RichText::new(truncate(name, 24))
-                    .size(15.0)
-                    .family(theme::semibold_family())
-                    .color(tokens.text),
-            );
-        });
-        ui.add_space(8.0);
-        ui.with_layout(wrap_layout(ui), |ui| {
-            let kind_label = ar(kind);
-            Badge::new(&kind_label, BadgeTone::Neutral).show(ui);
-            if installed {
-                let label = ar("مثبت");
-                Badge::new(&label, BadgeTone::Success).show(ui);
-            }
-        });
+    let (clicked, button) = fixed_card(ui, 210.0, 228.0, tokens, palette, |ui| {
+        package_icon(ui, 56.0, name, tokens);
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(truncate(name, 22))
+                .size(15.5)
+                .family(theme::semibold_family())
+                .color(tokens.text),
+        );
+        ui.label(
+            RichText::new(ar(&format!("حزمة {kind}")))
+                .small()
+                .color(tokens.muted_text),
+        );
         ui.add_space(10.0);
+        card_price_line(ui, installed, tokens);
+        ui.add_space(12.0);
         if installed {
             if Button::new(ar("فتح"))
                 .variant(ButtonVariant::Outline)
@@ -2067,24 +2885,27 @@ fn group_package_card(
     }
 }
 
-/// Installed package row. `CardAction::Install` here means "remove".
+/// Installed package row (library). `CardAction::Install` means "remove".
 fn installed_row(
     ui: &mut Ui,
     package: &InstalledPackage,
     busy: bool,
     tokens: ThemeTokens,
+    palette: Palette,
 ) -> CardAction {
     let mut action = CardAction::None;
-    full_width_card(ui, |ui| {
+    panel(ui, palette, |ui| {
         direction::horizontal(ui, |ui| {
-            package_icon(ui, 40.0, &package.name, tokens);
+            package_icon(ui, 48.0, &package.name, tokens);
+            ui.add_space(4.0);
             // Bounded name/meta column, reserving room for the reason
             // badge and the trailing buttons so they stay on-screen.
-            let column_width = (ui.available_width() - 300.0).clamp(140.0, 520.0);
+            let column_width = (ui.available_width() - 320.0).clamp(140.0, 520.0);
             start_column(ui, column_width, |ui| {
                 let name_response = ui.add(
                     egui::Label::new(
                         RichText::new(&package.name)
+                            .size(15.0)
                             .family(theme::semibold_family())
                             .color(tokens.text),
                     )

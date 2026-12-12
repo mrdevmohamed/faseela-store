@@ -53,6 +53,7 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
             "--page" => {
                 if let Some(page) = value(&mut iter) {
                     args.page = match page.as_str() {
+                        "apps" => Page::Apps,
                         "installed" => Page::Installed,
                         "updates" => Page::Updates,
                         _ => Page::Home,
@@ -71,7 +72,7 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
             "--search" => args.search = value(&mut iter),
             "--help" | "-h" => {
                 println!(
-                    "faseela-store [--page home|installed|updates] \
+                    "faseela-store [--page home|apps|installed|updates] \
                      [--theme light|dark] [--package NAME] [--search TERM]"
                 );
                 std::process::exit(0);
