@@ -6,10 +6,10 @@
 //! `org.faseela.nawa.<verb>`, and stream stderr progress lines to a callback.
 //!
 //! Parsing is tolerant/additive: unknown fields are ignored and missing
-//! fields default, per the schema-1 compatibility promise. Errors are
-//! returned as raw strings (the machine API's `error.message` plus its
-//! causes, or nawa's human stderr); localizing/prefixing them is the UI's
-//! job.
+//! fields default, per the schema-1 compatibility promise. Failures are
+//! returned as [`NawaError`]: the machine API's `error.message` plus its
+//! causes, already reduced to human text — the raw JSON error document
+//! never reaches the UI. Localizing/prefixing them is the UI's job.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -209,18 +209,22 @@ impl Client {
     }
 
     /// Available groups: `group list --available --json`.
-    pub fn groups(&self) -> Result<Vec<Group>, String> {
+    pub fn groups(&self) -> Result<Vec<Group>, NawaError> {
         let out = self.capture(&["group", "list", "--available", "--json"])?;
         if out.status.success() {
             parse_groups(&out.stdout)
         } else {
-            Err(parse_error_message(&out.stderr, out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
     /// Search recipes: `search TERM --json`. No matches is `Ok(vec![])`,
     /// even though nawa exits 1 for an empty result set.
-    pub fn search(&self, term: &str) -> Result<Vec<SearchResult>, String> {
+    pub fn search(&self, term: &str) -> Result<Vec<SearchResult>, NawaError> {
         let out = self.capture(&["search", term, "--json"])?;
         if out.status.success() {
             return parse_search(&out.stdout);
@@ -230,36 +234,52 @@ impl Client {
         {
             return Ok(results);
         }
-        Err(parse_error_message(&out.stderr, out.status.code()))
+        Err(parse_error(
+            &out.stderr,
+            Some(&out.stdout),
+            out.status.code(),
+        ))
     }
 
     /// Package details: `info NAME --json`.
-    pub fn info(&self, name: &str) -> Result<PackageInfo, String> {
+    pub fn info(&self, name: &str) -> Result<PackageInfo, NawaError> {
         let out = self.capture(&["info", name, "--json"])?;
         if out.status.success() {
             parse_info(&out.stdout)
         } else {
-            Err(parse_error_message(&out.stderr, out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
     /// All installed packages: `query --json`.
-    pub fn installed(&self) -> Result<Vec<InstalledPackage>, String> {
+    pub fn installed(&self) -> Result<Vec<InstalledPackage>, NawaError> {
         let out = self.capture(&["query", "--json"])?;
         if out.status.success() {
             parse_installed(&out.stdout)
         } else {
-            Err(parse_error_message(&out.stderr, out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
     /// Available updates from the repository: `outdated --from repo --json`.
-    pub fn outdated(&self) -> Result<Vec<Update>, String> {
+    pub fn outdated(&self) -> Result<Vec<Update>, NawaError> {
         let out = self.capture(&["outdated", "--from", "repo", "--json"])?;
         if out.status.success() {
             parse_outdated(&out.stdout)
         } else {
-            Err(parse_error_message(&out.stderr, out.status.code()))
+            Err(parse_error(
+                &out.stderr,
+                Some(&out.stdout),
+                out.status.code(),
+            ))
         }
     }
 
@@ -268,7 +288,7 @@ impl Client {
     /// [`Action::Upgrade`] means "upgrade everything". A blocked plan
     /// (document on stdout, exit 1) is returned as `Ok` with
     /// `blocked == true` and explanatory `notes`, not as an error.
-    pub fn plan(&self, action: Action, names: &[String]) -> Result<Plan, String> {
+    pub fn plan(&self, action: Action, names: &[String]) -> Result<Plan, NawaError> {
         check_names(action, names)?;
         let args = plan_args(action, names);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -282,7 +302,11 @@ impl Client {
         {
             return Ok(plan);
         }
-        Err(parse_error_message(&out.stderr, out.status.code()))
+        Err(parse_error(
+            &out.stderr,
+            Some(&out.stdout),
+            out.status.code(),
+        ))
     }
 
     /// Apply `action` to `names` (empty = everything, for
@@ -294,7 +318,7 @@ impl Client {
         action: Action,
         names: &[String],
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(), String> {
+    ) -> Result<(), NawaError> {
         check_names(action, names)?;
         let (program, args) = self.run_command(action, names);
         let mut child = Command::new(&program)
@@ -304,7 +328,7 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|err| format!("failed to run {}: {err}", program.display()))?;
+            .map_err(|err| NawaError::new(format!("failed to run {}: {err}", program.display())))?;
 
         // Drain stdout (the plan document) on a thread so a full pipe can
         // never block the child while we stream stderr.
@@ -318,6 +342,12 @@ impl Client {
         });
 
         let mut stderr_lines: Vec<String> = Vec::new();
+        // Brace depth while inside a JSON document printed on stderr, so a
+        // pretty-printed error document is suppressed line by line too.
+        // (Braces inside strings are counted as well; the error document
+        // is the last thing nawa prints, so over-suppressing trailing
+        // progress is not a concern.)
+        let mut json_depth = 0usize;
         if let Some(stderr_pipe) = child.stderr.take() {
             for line in BufReader::new(stderr_pipe).lines() {
                 let line = match line {
@@ -325,18 +355,25 @@ impl Client {
                     Err(_) => break,
                 };
                 // The machine-readable error document is reported through
-                // the returned Err, not as a progress line.
-                if !line.trim().is_empty() && !is_error_doc_line(&line) {
+                // the returned Err, not as a progress line: raw JSON must
+                // never reach the progress log.
+                let in_json = json_depth > 0;
+                if in_json || line.trim_start().starts_with('{') {
+                    json_depth = json_depth
+                        .saturating_add(line.matches('{').count())
+                        .saturating_sub(line.matches('}').count());
+                }
+                if !line.trim().is_empty() && !in_json && !is_json_doc_line(&line) {
                     on_progress(parse_progress_line(&line));
                 }
                 stderr_lines.push(line);
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|err| format!("failed to wait for {}: {err}", program.display()))?;
-        let _ = stdout_thread.join();
+        let status = child.wait().map_err(|err| {
+            NawaError::new(format!("failed to wait for {}: {err}", program.display()))
+        })?;
+        let stdout = stdout_thread.join().unwrap_or_default();
 
         if status.success() {
             return Ok(());
@@ -346,23 +383,25 @@ impl Client {
         // (or the program could not be executed). It usually explains itself
         // on stderr; only fill in when it said nothing.
         if self.use_pkexec && stderr.trim().is_empty() && matches!(status.code(), Some(126 | 127)) {
-            return Err(format!(
+            return Err(NawaError::new(format!(
                 "authorization was dismissed or denied (pkexec exited with code {})",
                 status.code().unwrap_or_default()
-            ));
+            )));
         }
-        Err(parse_error_message(&stderr, status.code()))
+        Err(parse_error(&stderr, Some(&stdout), status.code()))
     }
 
     /// Run the binary directly (reads and dry-runs are unprivileged),
     /// capturing stdout and stderr.
-    fn capture(&self, args: &[&str]) -> Result<Captured, String> {
+    fn capture(&self, args: &[&str]) -> Result<Captured, NawaError> {
         let output = Command::new(&self.bin)
             .args(args)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .output()
-            .map_err(|err| format!("failed to run {}: {err}", self.bin.display()))?;
+            .map_err(|err| {
+                NawaError::new(format!("failed to run {}: {err}", self.bin.display()))
+            })?;
         Ok(Captured {
             status: output.status,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -402,9 +441,9 @@ impl Client {
     }
 }
 
-fn check_names(action: Action, names: &[String]) -> Result<(), String> {
+fn check_names(action: Action, names: &[String]) -> Result<(), NawaError> {
     if action != Action::Upgrade && names.is_empty() {
-        return Err("no packages specified".to_string());
+        return Err(NawaError::new("no packages specified"));
     }
     Ok(())
 }
@@ -424,12 +463,17 @@ fn plan_args(action: Action, names: &[String]) -> Vec<String> {
 // Wire documents (schema 1) and their parsers.
 // ---------------------------------------------------------------------------
 
-fn parse_doc<T>(stdout: &str, what: &str) -> Result<T, String>
+fn parse_doc<T>(stdout: &str, what: &str) -> Result<T, NawaError>
 where
     T: for<'de> Deserialize<'de>,
 {
+    // An error document where a result document was expected (on stdout
+    // instead of stderr) is still an error, never an empty result.
+    if let Some(error) = error_from_doc(stdout) {
+        return Err(error);
+    }
     serde_json::from_str(stdout.trim())
-        .map_err(|err| format!("could not parse nawa {what} response: {err}"))
+        .map_err(|err| NawaError::new(format!("could not parse nawa {what} response: {err}")))
 }
 
 #[derive(Deserialize)]
@@ -438,7 +482,7 @@ struct GroupsDoc {
     groups: Vec<Group>,
 }
 
-pub(crate) fn parse_groups(stdout: &str) -> Result<Vec<Group>, String> {
+pub(crate) fn parse_groups(stdout: &str) -> Result<Vec<Group>, NawaError> {
     Ok(parse_doc::<GroupsDoc>(stdout, "group list")?.groups)
 }
 
@@ -448,7 +492,7 @@ struct SearchDoc {
     results: Vec<SearchResult>,
 }
 
-pub(crate) fn parse_search(stdout: &str) -> Result<Vec<SearchResult>, String> {
+pub(crate) fn parse_search(stdout: &str) -> Result<Vec<SearchResult>, NawaError> {
     Ok(parse_doc::<SearchDoc>(stdout, "search")?.results)
 }
 
@@ -499,7 +543,7 @@ struct InstalledDetail {
     size: Option<u64>,
 }
 
-pub(crate) fn parse_info(stdout: &str) -> Result<PackageInfo, String> {
+pub(crate) fn parse_info(stdout: &str) -> Result<PackageInfo, NawaError> {
     let package = parse_doc::<InfoDoc>(stdout, "info")?.package;
     let (installed_size, reason) = match package.installed_detail {
         Some(detail) => (
@@ -535,7 +579,7 @@ struct QueryDoc {
     packages: Vec<InstalledPackage>,
 }
 
-pub(crate) fn parse_installed(stdout: &str) -> Result<Vec<InstalledPackage>, String> {
+pub(crate) fn parse_installed(stdout: &str) -> Result<Vec<InstalledPackage>, NawaError> {
     Ok(parse_doc::<QueryDoc>(stdout, "query")?.packages)
 }
 
@@ -563,7 +607,7 @@ struct VersionRel {
     rel: u32,
 }
 
-pub(crate) fn parse_outdated(stdout: &str) -> Result<Vec<Update>, String> {
+pub(crate) fn parse_outdated(stdout: &str) -> Result<Vec<Update>, NawaError> {
     let doc = parse_doc::<OutdatedDoc>(stdout, "outdated")?;
     Ok(doc
         .updates
@@ -588,7 +632,7 @@ struct CommandDoc {
 
 /// Parse a plan document, dispatching on its `command` field and falling
 /// back to the requested action's shape.
-pub(crate) fn parse_plan(action: Action, stdout: &str) -> Result<Plan, String> {
+pub(crate) fn parse_plan(action: Action, stdout: &str) -> Result<Plan, NawaError> {
     let command = parse_doc::<CommandDoc>(stdout, "plan")
         .map(|doc| doc.command)
         .unwrap_or_default();
@@ -646,7 +690,7 @@ struct PlanTotals {
     installed_size: u64,
 }
 
-pub(crate) fn parse_install_plan(stdout: &str) -> Result<Plan, String> {
+pub(crate) fn parse_install_plan(stdout: &str) -> Result<Plan, NawaError> {
     let doc = parse_doc::<InstallPlanDoc>(stdout, "plan")?;
     let packages: Vec<PlanPackage> = doc
         .packages
@@ -661,7 +705,7 @@ pub(crate) fn parse_install_plan(stdout: &str) -> Result<Plan, String> {
             },
             download_size: row.download_size,
             installed_size: row.installed_size,
-            reason: row.reason,
+            reason: human_text(row.reason),
         })
         .collect();
     let (download_total, installed_total) = match doc.totals {
@@ -712,7 +756,7 @@ struct UpgradeAvailable {
     installed_size: Option<u64>,
 }
 
-pub(crate) fn parse_upgrade_plan(stdout: &str) -> Result<Plan, String> {
+pub(crate) fn parse_upgrade_plan(stdout: &str) -> Result<Plan, NawaError> {
     let doc = parse_doc::<UpgradePlanDoc>(stdout, "upgrade")?;
     let mut packages: Vec<PlanPackage> = doc
         .packages
@@ -747,7 +791,7 @@ pub(crate) fn parse_upgrade_plan(stdout: &str) -> Result<Plan, String> {
         download_total,
         installed_total,
         blocked: doc.blocked,
-        notes: doc.notes,
+        notes: doc.notes.into_iter().map(human_text).collect(),
     })
 }
 
@@ -772,7 +816,7 @@ struct RemovePlanRow {
     dependents: Vec<String>,
 }
 
-pub(crate) fn parse_remove_plan(stdout: &str) -> Result<Plan, String> {
+pub(crate) fn parse_remove_plan(stdout: &str) -> Result<Plan, NawaError> {
     let doc = parse_doc::<RemovePlanDoc>(stdout, "remove")?;
     let mut notes: Vec<String> = Vec::new();
     let packages: Vec<PlanPackage> = doc
@@ -826,6 +870,45 @@ fn sum_sizes(packages: &[PlanPackage]) -> (u64, u64) {
 
 // --- Errors and progress ----------------------------------------------------
 
+/// A failure from nawa, already reduced to human text: the outermost
+/// `error.message` from the machine API's error document, with its
+/// `causes` chain kept apart so the UI can show them as secondary detail.
+/// The raw JSON document itself is never carried here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NawaError {
+    message: String,
+    causes: Vec<String>,
+}
+
+impl NawaError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        NawaError {
+            message: message.into(),
+            causes: Vec::new(),
+        }
+    }
+
+    /// The outermost failure context, e.g. `install curl`.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The chain under the message, outermost first, e.g. `["disk full"]`.
+    pub fn causes(&self) -> &[String] {
+        &self.causes
+    }
+}
+
+impl std::fmt::Display for NawaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        for cause in &self.causes {
+            write!(f, ": {cause}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct ErrorDoc {
     #[serde(default)]
@@ -840,41 +923,116 @@ struct ErrorBody {
     causes: Vec<String>,
 }
 
-fn is_error_doc_line(line: &str) -> bool {
-    line.trim_start().starts_with("{\"schema\"")
+/// Parse one candidate error document. Key order and spacing are
+/// irrelevant — real nawa serializes through `serde_json::Value`, whose
+/// map sorts keys, so the document on the wire is
+/// `{"error":{"causes":[...],"message":"..."},"schema":1}`, NOT the
+/// schema-first shape in the docs example. Anything that is not an error
+/// document (a result document, human text) yields `None`.
+fn parse_error_doc(text: &str) -> Option<NawaError> {
+    let body = serde_json::from_str::<ErrorDoc>(text).ok()?.error?;
+    let mut causes: Vec<String> = body
+        .causes
+        .into_iter()
+        .filter(|cause| !cause.trim().is_empty())
+        .collect();
+    let message = if body.message.trim().is_empty() {
+        if causes.is_empty() {
+            return None;
+        }
+        causes.remove(0)
+    } else {
+        body.message
+    };
+    Some(NawaError { message, causes })
 }
 
-/// Extract the error message from nawa's stderr: the last line, when it is
-/// the machine-readable `{"schema":1,"error":{...}}` document (human
-/// progress lines may precede it), otherwise the human stderr text.
-pub(crate) fn parse_error_message(stderr: &str, exit_code: Option<i32>) -> String {
-    for line in stderr.lines().rev() {
-        let line = line.trim();
-        if !line.starts_with("{\"schema\"") {
+/// Find an error document anywhere in `text`: the whole text, a single
+/// line (human progress lines may precede it, a prefix may precede the
+/// brace), or a pretty-printed multi-line document.
+fn error_from_doc(text: &str) -> Option<NawaError> {
+    if let Some(error) = parse_error_doc(text.trim()) {
+        return Some(error);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate().rev() {
+        let Some(start) = line.find('{') else {
             continue;
+        };
+        if let Some(error) = parse_error_doc(line[start..].trim()) {
+            return Some(error);
         }
-        if let Ok(doc) = serde_json::from_str::<ErrorDoc>(line)
-            && let Some(error) = doc.error
-        {
-            if error.causes.is_empty() {
-                if !error.message.is_empty() {
-                    return error.message;
+        if line.trim_start().starts_with('{') {
+            for end in (index + 1..=lines.len()).rev() {
+                let candidate = lines[index..end].join("\n");
+                if let Some(error) = parse_error_doc(candidate.trim()) {
+                    return Some(error);
                 }
-            } else if error.message.is_empty() {
-                return error.causes.join(": ");
-            } else {
-                return format!("{}: {}", error.message, error.causes.join(": "));
             }
         }
     }
-    let human = stderr.trim();
-    if !human.is_empty() {
-        return human.to_string();
+    None
+}
+
+/// Reduce a free-text field from a result document (plan notes, package
+/// reasons) to human text: if it somehow carries an error document, show
+/// that document's message instead of the raw JSON.
+fn human_text(text: String) -> String {
+    match error_from_doc(&text) {
+        Some(error) => error.message,
+        None => text,
     }
-    match exit_code {
+}
+
+/// Whether a stderr line is (the start of) a JSON document rather than a
+/// human progress line. Progress lines never start with a brace.
+fn is_json_doc_line(line: &str) -> bool {
+    line.trim_start().starts_with('{')
+}
+
+/// Whether a line is a JSON fragment that must not be shown as human
+/// error text (an unparseable or empty error document, its continuation
+/// lines, ...).
+fn is_json_fragment(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(['{', '}', '[', ']', '"'])
+        || line.contains("\"error\"")
+        || line.contains("\"schema\"")
+        || line.contains("\"causes\"")
+}
+
+/// Extract the failure from a nawa invocation: the error document on
+/// stderr (per the machine API), defensively also one on stdout, else
+/// the human stderr text with progress lines and JSON fragments removed
+/// (first line as the message, the next few as causes — never a raw
+/// stderr dump), else a generic exit-status message.
+pub(crate) fn parse_error(stderr: &str, stdout: Option<&str>, exit_code: Option<i32>) -> NawaError {
+    if let Some(error) = error_from_doc(stderr) {
+        return error;
+    }
+    if let Some(error) = stdout.and_then(error_from_doc) {
+        return error;
+    }
+    let human: Vec<String> = stderr
+        .lines()
+        .map(|line| strip_ansi(line).trim().to_string())
+        .filter(|line| {
+            !line.is_empty()
+                && !is_json_fragment(line)
+                && !matches!(parse_progress_line(line), Progress::Step { .. })
+                && !line.starts_with("nawa: ok:")
+        })
+        .collect();
+    if let Some((message, causes)) = human.split_first() {
+        return NawaError {
+            message: message.clone(),
+            causes: causes.iter().take(3).cloned().collect(),
+        };
+    }
+    NawaError::new(match exit_code {
         Some(code) => format!("nawa exited with code {code}"),
         None => "nawa was terminated by a signal".to_string(),
-    }
+    })
 }
 
 /// Parse one stderr line into a [`Progress`] event. Lines look like
@@ -1118,31 +1276,123 @@ mod tests {
     fn parses_error_doc_after_progress_lines() {
         let stderr = "nawa: [1/2] fetching curl-8.10-1 from the repository\n\
                       {\"schema\":1,\"error\":{\"message\":\"install curl\",\"causes\":[\"disk full\"]}}";
-        assert_eq!(
-            parse_error_message(stderr, Some(1)),
-            "install curl: disk full"
-        );
+        let error = parse_error(stderr, None, Some(1));
+        assert_eq!(error.message(), "install curl");
+        assert_eq!(error.causes(), ["disk full"]);
+    }
+
+    #[test]
+    fn parses_error_doc_in_real_nawa_key_order() {
+        // Real nawa serializes through serde_json::Value, whose map sorts
+        // keys: "error" before "schema", "causes" before "message". This
+        // exact shape leaked to the user as raw JSON on the first ISO test.
+        let stderr = "nawa: [1/2] fetching curl-8.10-1 from the repository\n\
+                      {\"error\":{\"causes\":[\"disk full\"],\"message\":\"install curl\"},\"schema\":1}";
+        let error = parse_error(stderr, None, Some(1));
+        assert_eq!(error.message(), "install curl");
+        assert_eq!(error.causes(), ["disk full"]);
+        assert!(is_json_doc_line(
+            "{\"error\":{\"causes\":[],\"message\":\"x\"},\"schema\":1}"
+        ));
+        assert!(!is_json_doc_line(
+            "nawa: [1/2] fetching curl-8.10-1 from the repository"
+        ));
     }
 
     #[test]
     fn parses_error_doc_without_causes() {
-        let stderr = r##"{"schema":1,"error":{"message":"cannot remove libfoo (required by app): still required by installed packages; remove the dependents too, or pass --force","causes":[]}}"##;
+        let stderr = r##"{"error":{"causes":[],"message":"cannot remove libfoo (required by app): still required by installed packages; remove the dependents too, or pass --force"},"schema":1}"##;
+        let error = parse_error(stderr, None, Some(1));
         assert_eq!(
-            parse_error_message(stderr, Some(1)),
+            error.message(),
             "cannot remove libfoo (required by app): still required by installed packages; remove the dependents too, or pass --force"
         );
+        assert!(error.causes().is_empty());
+    }
+
+    #[test]
+    fn parses_pretty_printed_and_prefixed_error_docs() {
+        let pretty = "nawa: working\n{\n  \"error\": {\n    \"causes\": [\"disk full\"],\n    \"message\": \"install curl\"\n  },\n  \"schema\": 1\n}";
+        let error = parse_error(pretty, None, Some(1));
+        assert_eq!(error.message(), "install curl");
+        assert_eq!(error.causes(), ["disk full"]);
+
+        let prefixed = "nawa: { \"schema\" : 1, \"error\" : { \"message\" : \"install curl\", \"causes\" : [] } }";
+        let error = parse_error(prefixed, None, Some(1));
+        assert_eq!(error.message(), "install curl");
+    }
+
+    #[test]
+    fn parses_error_doc_on_stdout_defensively() {
+        let stdout = r##"{"error":{"causes":["disk full"],"message":"install curl"},"schema":1}"##;
+        let error = parse_error("", Some(stdout), Some(1));
+        assert_eq!(error.message(), "install curl");
+        assert_eq!(error.causes(), ["disk full"]);
+
+        // A result document on stdout is not an error document, and an
+        // error document where a result was expected is an Err, not an
+        // empty result.
+        assert!(parse_search(stdout).is_err());
+        assert_eq!(parse_search(stdout).unwrap_err().message(), "install curl");
+    }
+
+    #[test]
+    fn error_doc_with_only_causes_promotes_first_cause() {
+        let stderr =
+            r##"{"error":{"causes":["disk full","while writing /usr"],"message":""},"schema":1}"##;
+        let error = parse_error(stderr, None, Some(1));
+        assert_eq!(error.message(), "disk full");
+        assert_eq!(error.causes(), ["while writing /usr"]);
+    }
+
+    #[test]
+    fn empty_or_malformed_error_doc_never_leaks_raw_json() {
+        for stderr in [
+            r##"{"error":{"causes":[],"message":""},"schema":1}"##,
+            r##"{"error":"disk full","schema":1}"##,
+            r##"{"error":{"causes":[42],"message":"install curl"},"schema":1}"##,
+            "{\"error\":{\"causes\":[\"disk full\"]",
+        ] {
+            let error = parse_error(stderr, None, Some(1));
+            let shown = format!("{} {:?}", error.message(), error.causes());
+            assert!(
+                !shown.contains('{') && !shown.contains("\"schema\""),
+                "raw JSON leaked for {stderr}: {shown}"
+            );
+            assert_eq!(error.message(), "nawa exited with code 1");
+        }
     }
 
     #[test]
     fn error_message_falls_back_to_human_stderr() {
-        // Clap usage errors are human text on stderr, exit 2.
+        // Clap usage errors are human text on stderr, exit 2: the first
+        // line is the message, the usage dump is demoted to causes.
+        let error = parse_error(
+            "error: unexpected argument '--bogus' found\n\nUsage: nawa search [OPTIONS] <TERM>\n",
+            None,
+            Some(2),
+        );
         assert_eq!(
-            parse_error_message("error: unexpected argument '--bogus' found\n", Some(2)),
+            error.message(),
             "error: unexpected argument '--bogus' found"
         );
-        assert_eq!(parse_error_message("", Some(1)), "nawa exited with code 1");
+        assert_eq!(error.causes(), ["Usage: nawa search [OPTIONS] <TERM>"]);
+
+        // Progress lines are not part of the failure text.
+        let error = parse_error(
+            "nawa: [1/2] fetching curl-8.10-1 from the repository\npkexec: authorization failed\n",
+            None,
+            Some(126),
+        );
+        assert_eq!(error.message(), "pkexec: authorization failed");
+        assert!(error.causes().is_empty());
+
         assert_eq!(
-            parse_error_message("  \n", None),
+            parse_error("", None, Some(1)).message(),
+            "nawa exited with code 1"
+        );
+        assert_eq!(
+            parse_error("  \n", None, None).message(),
             "nawa was terminated by a signal"
         );
     }

@@ -13,8 +13,10 @@ changes between invocations, so screenshots are reproducible.
 Contract mirrored from nawa's docs/machine-api.md:
   * exactly one JSON document on stdout, carrying "schema": 1 and
     "command"; progress lines ("[n/total] ...") go to stderr;
-  * failures print {"schema":1,"error":{"message":...,"causes":[...]}}
-    on stderr and exit 1;
+  * failures print {"error":{"causes":[...],"message":...},"schema":1}
+    on stderr and exit 1 (real nawa serializes through serde_json::Value,
+    whose map sorts keys — mirrored here so the store cannot accidentally
+    depend on key order);
   * a search/query with no match prints its (empty) document, exits 1;
   * sizes are bytes.
 Deliberate leniency vs real nawa: mutations do not require --yes, and
@@ -137,7 +139,7 @@ def emit(doc):
 
 def fail(message, causes):
     sys.stderr.write(json.dumps(
-        {"schema": 1, "error": {"message": message, "causes": causes}},
+        {"error": {"causes": causes, "message": message}, "schema": 1},
         ensure_ascii=False) + "\n")
     return 1
 

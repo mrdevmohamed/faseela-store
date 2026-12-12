@@ -4,6 +4,7 @@
 //! delegated to the `nawa` client module on background threads (see `app`).
 
 mod app;
+mod i18n;
 mod mark;
 mod nawa;
 
@@ -21,15 +22,23 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "متجر فاسيلا",
+        "Faseela Store — متجر فاسيلا",
         options,
         Box::new(move |cc| {
             let preset = args.theme.unwrap_or_default();
             theme::apply_preset(&cc.egui_ctx, preset);
             theme::install_fonts(&cc.egui_ctx);
-            // Arabic RTL is the primary interface direction; the shell
-            // re-applies the persisted settings every frame after this.
-            direction::apply(&cc.egui_ctx, direction::Direction::Rtl);
+            // Arabic RTL is the default interface direction (English is
+            // LTR); the shell re-applies the persisted language and
+            // settings every frame after this.
+            direction::apply(
+                &cc.egui_ctx,
+                if args.lang.is_some_and(|lang| !lang.is_rtl()) {
+                    direction::Direction::Ltr
+                } else {
+                    direction::Direction::Rtl
+                },
+            );
             Ok(Box::new(StoreApp::new(cc, args)))
         }),
     )
@@ -38,7 +47,8 @@ fn main() -> eframe::Result<()> {
 /// Parse the small flag set used for screenshots and manual testing:
 ///
 /// `--page home|installed|updates`, `--theme light|dark`,
-/// `--package NAME` (open its detail page), `--search TERM`.
+/// `--lang ar|en`, `--package NAME` (open its detail page),
+/// `--search TERM`.
 /// Both `--flag value` and `--flag=value` forms are accepted; unknown
 /// flags are ignored so a stray desktop-file argument never blocks launch.
 fn parse_args(argv: Vec<String>) -> CliArgs {
@@ -81,11 +91,16 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
                 }
             }
             "--search" => args.search = value(&mut iter),
+            "--lang" => {
+                if let Some(lang) = value(&mut iter) {
+                    args.lang = i18n::Lang::from_code(&lang);
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "faseela-store [--page home|apps|installed|updates] \
-                     [--theme light|dark] [--package NAME] [--search TERM] \
-                     [--size WIDTHxHEIGHT]"
+                     [--theme light|dark] [--lang ar|en] [--package NAME] \
+                     [--search TERM] [--size WIDTHxHEIGHT]"
                 );
                 std::process::exit(0);
             }

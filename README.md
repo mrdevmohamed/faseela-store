@@ -1,8 +1,8 @@
 # متجر فسيلة — Faseela Store
 
 متجر برامج رسومي واحد لكل نكهات فسيلة (GNOME وKDE وXFCE وMATE وCinnamon
-وSway وCosmic وغيرها)، مبني على مكتبة **faseela-ui** (egui) بواجهة عربية
-كاملة من اليمين لليسار (RTL). المتجر لا يدير الحزم بنفسه؛ هو واجهة فوق
+وSway وCosmic وغيرها)، مبني على مكتبة **faseela-ui** (egui) بواجهة عربية كاملة من اليمين لليسار (RTL) افتراضيًا، مع دعم الإنجليزية
+من اليسار لليمين (LTR) ومبدّل لغة في الشريط الجانبي. المتجر لا يدير الحزم بنفسه؛ هو واجهة فوق
 مدير الحزم **nawa** ويقوده عبر واجهته البرمجية الرسمية (machine API).
 
 ## المميزات (الإصدار الأول)
@@ -17,7 +17,8 @@
 - صفحة التحديثات: الحزم المثبتة التي لها إصدار أحدث في المستودع،
   وتحديثها منفردة أو دفعة واحدة
 - صفحة الحزم المثبتة
-- واجهة عربية RTL، وسمات فاتحة وداكنة من faseela-ui
+- واجهة عربية RTL افتراضيًا وإنجليزية LTR (الاختيار محفوظ)، وسمات
+  فاتحة وداكنة من faseela-ui
 - تصميم على طراز Microsoft Store: شريط تنقّل جانبي (الرئيسية،
   التصنيفات، المكتبة، التحديثات)، بحث بارز في الأعلى، بانر مميز،
   وصفوف أفقية لبطاقات البرامج في الرئيسية
@@ -101,7 +102,8 @@ cargo run --release -- --search vlc
 
 One graphical software store shared by every Faseela flavor (GNOME, KDE,
 XFCE, MATE, Cinnamon, Sway, Cosmic, …), built on **faseela-ui** (egui)
-with a full Arabic right-to-left (RTL) interface. The store does not
+with a full Arabic right-to-left (RTL) interface by default and an
+English left-to-right (LTR) mode, switchable from the navigation rail. The store does not
 manage packages itself; it is a front-end over the **nawa** package
 manager, driven through nawa's official machine API.
 
@@ -117,7 +119,8 @@ manager, driven through nawa's official machine API.
 - Updates page: installed packages with a newer version in the
   repository, upgradable individually or all at once
 - Installed-packages page
-- Arabic RTL UI, light and dark faseela-ui themes
+- Arabic RTL UI by default, English LTR one toggle away (the choice
+  is persisted), light and dark faseela-ui themes
 
 ## Build & run
 
