@@ -3054,6 +3054,10 @@ fn fixed_card<R>(
             .layout(Layout::top_down(align)),
     );
     child.set_clip_rect(rect);
+    // Card text is not selectable: selectable labels sense
+    // click-and-drag and swallow the card's own click, so clicking
+    // a card title did nothing (GUI 48990939900).
+    child.style_mut().interaction.selectable_labels = false;
     child.set_width(width - 32.0);
     // Explicit add_space calls provide the rhythm; default item spacing
     // would push content past the fixed height.
@@ -3560,5 +3564,58 @@ mod layout_tests {
         ] {
             assert!(!shown.contains(raw), "raw JSON {raw} leaked: {shown}");
         }
+    }
+
+    #[test]
+    #[allow(deprecated)] // CentralPanel::show_inside in egui 0.37
+    fn card_click_on_title_label_opens_card() {
+        // GUI 48990939900: the driver clicked the "make" card title
+        // and the detail page never opened. Card labels must not
+        // swallow the card's click.
+        use super::{Palette, fixed_card, theme};
+        use faseela_ui::egui::{
+            self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, RichText, pos2, vec2,
+        };
+        let ctx = egui::Context::default();
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let mut clicked = false;
+        let mut frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let (card_clicked, ()) = fixed_card(ui, 200.0, 252.0, tokens, palette, |ui| {
+                        ui.label(RichText::new("make").size(15.5));
+                        ui.label("GNU Make utility to maintain groups of programs");
+                    });
+                    clicked = card_clicked;
+                });
+            });
+            output.textures_delta.clear();
+        };
+        // CentralPanel default frame margin is 8; card content starts
+        // at 8+16=24, so (40, 32) sits on the "make" title glyphs.
+        let at = Pos2::new(40.0, 32.0);
+        frame(vec![Event::PointerMoved(at)]);
+        frame(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        frame(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(
+            clicked,
+            "click on card title did not register as card click"
+        );
     }
 }
