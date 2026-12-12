@@ -120,7 +120,10 @@ manager, driven through nawa's official machine API.
   repository, upgradable individually or all at once
 - Installed-packages page
 - Arabic RTL UI by default, English LTR one toggle away (the choice
-  is persisted), light and dark faseela-ui themes
+  is persisted), light and dark faseela-ui themes. Group names and
+  descriptions follow the UI language (nawa's `name_en`/`name_ar`
+  pairs, canonical text as fallback); package summaries are catalog
+  data and currently English in both modes
 
 ## Build & run
 

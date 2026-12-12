@@ -17,7 +17,14 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use serde::Deserialize;
 
+use crate::i18n::Lang;
+
 /// A package group from `group list --available --json`.
+///
+/// `name`/`description` are the canonical (English) text; nawa also
+/// emits optional localized pairs (`name_en`/`description_en`,
+/// `name_ar`/`description_ar`) when the catalog carries them. Older
+/// nawa/catalogs omit the pairs, hence `Option` + `#[serde(default)]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Group {
     #[serde(default)]
@@ -26,6 +33,14 @@ pub struct Group {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub name_en: Option<String>,
+    #[serde(default)]
+    pub description_en: Option<String>,
+    #[serde(default)]
+    pub name_ar: Option<String>,
+    #[serde(default)]
+    pub description_ar: Option<String>,
     #[serde(default)]
     pub installed: bool,
     /// Package names that are always part of the group.
@@ -37,6 +52,52 @@ pub struct Group {
     /// Package names the user may opt into.
     #[serde(default)]
     pub optional: Vec<String>,
+}
+
+impl Group {
+    /// Group name in `lang`: English picks `name_en`, Arabic picks
+    /// `name_ar`, each falling back to the canonical `name` (and, only
+    /// if that is empty too, to the other language's name rather than
+    /// rendering a blank title). Empty/whitespace localized values
+    /// count as absent.
+    pub fn display_name(&self, lang: Lang) -> &str {
+        pick_localized(
+            lang,
+            self.name_en.as_deref(),
+            self.name_ar.as_deref(),
+            &self.name,
+        )
+    }
+
+    /// Group description in `lang`; same fallback chain as
+    /// [`Group::display_name`].
+    pub fn display_description(&self, lang: Lang) -> &str {
+        pick_localized(
+            lang,
+            self.description_en.as_deref(),
+            self.description_ar.as_deref(),
+            &self.description,
+        )
+    }
+}
+
+/// Preferred-language text, else the canonical text, else the other
+/// language's text, else empty.
+fn pick_localized<'a>(
+    lang: Lang,
+    english: Option<&'a str>,
+    arabic: Option<&'a str>,
+    canonical: &'a str,
+) -> &'a str {
+    let (preferred, other) = match lang {
+        Lang::English => (english, arabic),
+        Lang::Arabic => (arabic, english),
+    };
+    [preferred, Some(canonical), other]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or("")
 }
 
 /// One hit from `search TERM --json`.
@@ -1181,6 +1242,80 @@ mod tests {
         assert_eq!(groups[0].mandatory, vec!["gcc"]);
         assert_eq!(groups[0].r#default, vec!["make"]);
         assert_eq!(groups[0].optional, vec!["gdb"]);
+        // Older nawa omits the localized pairs: they default to None
+        // and both languages fall back to the canonical text.
+        assert_eq!(groups[0].name_en, None);
+        assert_eq!(groups[0].name_ar, None);
+        assert_eq!(groups[0].display_name(Lang::English), "Development");
+        assert_eq!(groups[0].display_name(Lang::Arabic), "Development");
+        assert_eq!(
+            groups[0].display_description(Lang::Arabic),
+            "compilers and tools"
+        );
+    }
+
+    #[test]
+    fn group_display_picks_the_ui_language() {
+        let groups = parse_groups(
+            r##"{"schema":1,"command":"group list","groups":[{"id":"internet","name":"Internet","description":"Browsers and communication apps","name_en":"Internet","description_en":"Browsers and communication apps","name_ar":"الإنترنت","description_ar":"متصفحات وتطبيقات تواصل","installed":true,"mandatory":["firefox"],"default":[],"optional":[]}]}"##,
+        )
+        .unwrap();
+        let group = &groups[0];
+        assert_eq!(group.name_ar.as_deref(), Some("الإنترنت"));
+        assert_eq!(group.display_name(Lang::English), "Internet");
+        assert_eq!(group.display_name(Lang::Arabic), "الإنترنت");
+        assert_eq!(
+            group.display_description(Lang::English),
+            "Browsers and communication apps"
+        );
+        assert_eq!(
+            group.display_description(Lang::Arabic),
+            "متصفحات وتطبيقات تواصل"
+        );
+    }
+
+    #[test]
+    fn group_display_falls_back_to_canonical_then_other_language() {
+        // Only Arabic localized text (canonical is English): English
+        // falls back to the canonical name, Arabic uses name_ar.
+        let group = Group {
+            name: "Multimedia".to_string(),
+            description: "Audio and video".to_string(),
+            name_ar: Some("الوسائط".to_string()),
+            ..Group::default()
+        };
+        assert_eq!(group.display_name(Lang::English), "Multimedia");
+        assert_eq!(group.display_name(Lang::Arabic), "الوسائط");
+        assert_eq!(group.display_description(Lang::Arabic), "Audio and video");
+
+        // Only English localized text (canonical is Arabic, the old
+        // catalog shape): Arabic falls back to the canonical name.
+        let group = Group {
+            name: "الإنترنت".to_string(),
+            name_en: Some("Internet".to_string()),
+            ..Group::default()
+        };
+        assert_eq!(group.display_name(Lang::English), "Internet");
+        assert_eq!(group.display_name(Lang::Arabic), "الإنترنت");
+
+        // Empty/whitespace localized values count as absent.
+        let group = Group {
+            name: "Games".to_string(),
+            name_en: Some("  ".to_string()),
+            name_ar: Some(String::new()),
+            ..Group::default()
+        };
+        assert_eq!(group.display_name(Lang::English), "Games");
+        assert_eq!(group.display_name(Lang::Arabic), "Games");
+
+        // No canonical text either: the other language beats a blank.
+        let group = Group {
+            name_ar: Some("الألعاب".to_string()),
+            ..Group::default()
+        };
+        assert_eq!(group.display_name(Lang::English), "الألعاب");
+        assert_eq!(Group::default().display_name(Lang::English), "");
+        assert_eq!(Group::default().display_description(Lang::Arabic), "");
     }
 
     #[test]

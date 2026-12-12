@@ -21,8 +21,16 @@ fn main() -> eframe::Result<()> {
             .with_icon(mark::window_icon()),
         ..Default::default()
     };
+    // Window title in the requested language; without `--lang` the
+    // persisted choice is not known yet here, so keep the bilingual
+    // title rather than guessing.
+    let title = match args.lang {
+        Some(i18n::Lang::English) => "Faseela Store",
+        Some(i18n::Lang::Arabic) => "متجر فاسيلا",
+        None => "Faseela Store — متجر فاسيلا",
+    };
     eframe::run_native(
-        "Faseela Store — متجر فاسيلا",
+        title,
         options,
         Box::new(move |cc| {
             let preset = args.theme.unwrap_or_default();
