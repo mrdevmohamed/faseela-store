@@ -34,7 +34,8 @@ use faseela_ui::{
 use crate::{
     mark,
     nawa::{
-        Action, Client, Group, InstalledPackage, PackageInfo, Plan, Progress, SearchResult, Update,
+        Action, Client, Group, InstalledPackage, NawaError, PackageInfo, Plan, Progress,
+        SearchResult, Update,
     },
 };
 
@@ -139,7 +140,7 @@ impl OwnAction {
 struct Resource<T> {
     data: Option<T>,
     loading: bool,
-    error: Option<String>,
+    error: Option<NawaError>,
 }
 
 impl<T> Default for Resource<T> {
@@ -158,41 +159,41 @@ impl<T> Resource<T> {
         self.error = None;
     }
 
-    fn finish(&mut self, result: Result<T, String>) {
+    fn finish(&mut self, result: Result<T, NawaError>) {
         self.loading = false;
         match result {
             Ok(data) => {
                 self.data = Some(data);
                 self.error = None;
             }
-            Err(message) => self.error = Some(message),
+            Err(error) => self.error = Some(error),
         }
     }
 }
 
 /// Messages from worker threads to the UI thread.
 enum Msg {
-    Groups(Result<Vec<Group>, String>),
+    Groups(Result<Vec<Group>, NawaError>),
     Search {
         term: String,
-        result: Result<Vec<SearchResult>, String>,
+        result: Result<Vec<SearchResult>, NawaError>,
     },
     Info {
         name: String,
-        result: Result<PackageInfo, String>,
+        result: Result<PackageInfo, NawaError>,
     },
-    Installed(Result<Vec<InstalledPackage>, String>),
-    Outdated(Result<Vec<Update>, String>),
+    Installed(Result<Vec<InstalledPackage>, NawaError>),
+    Outdated(Result<Vec<Update>, NawaError>),
     Plan {
         action: OwnAction,
         names: Vec<String>,
-        result: Result<Plan, String>,
+        result: Result<Plan, NawaError>,
     },
     Progress(Progress),
     RunDone {
         action: OwnAction,
         names: Vec<String>,
-        result: Result<(), String>,
+        result: Result<(), NawaError>,
     },
 }
 
@@ -213,7 +214,7 @@ struct Detail {
     section: usize,
     info: Option<PackageInfo>,
     loading: bool,
-    error: Option<String>,
+    error: Option<NawaError>,
 }
 
 /// A plan waiting for the user's confirmation in a dialog.
@@ -482,7 +483,7 @@ impl StoreApp {
                                 detail.info = Some(info);
                                 detail.error = None;
                             }
-                            Err(message) => detail.error = Some(message),
+                            Err(error) => detail.error = Some(error),
                         }
                     }
                 }
@@ -510,11 +511,12 @@ impl StoreApp {
                                 plan,
                             });
                         }
-                        Err(message) => {
+                        Err(error) => {
                             // Stored in logical order; the error dialog
                             // applies display_text when rendering.
-                            self.error_dialog = Some(format!(
-                                "تعذّر إعداد خطة التنفيذ. لم يتغيّر شيء على الجهاز.\n\n{message}"
+                            self.error_dialog = Some(user_error(
+                                "تعذّر إعداد خطة التنفيذ. لم يتغيّر شيء على الجهاز.",
+                                &error,
                             ));
                         }
                     }
@@ -569,10 +571,11 @@ impl StoreApp {
                                 self.do_search(ctx, term);
                             }
                         }
-                        Err(message) => {
+                        Err(error) => {
                             self.toasts
                                 .push(Toast::new(ToastTone::Error, ar(action.failure_title())));
-                            self.error_dialog = Some(message);
+                            let wrapper = format!("{}.", action.failure_title());
+                            self.error_dialog = Some(user_error(&wrapper, &error));
                             self.load_installed(ctx);
                             self.load_outdated(ctx);
                         }
@@ -2588,9 +2591,9 @@ fn loading_row(ui: &mut Ui, label: &str) {
 }
 
 /// Honest error state with a retry button. Returns true when retry is hit.
-fn error_state(ui: &mut Ui, title: &str, error: &str) -> bool {
+fn error_state(ui: &mut Ui, title: &str, error: &NawaError) -> bool {
     let title = ar(title);
-    let description = display_text(error);
+    let description = display_text(&error_detail(error));
     let retry = ar("إعادة المحاولة");
     // Boxed to the content width so EmptyState centers within it in RTL
     // instead of within the remaining-rect its vertical layout inherits.
@@ -2603,6 +2606,27 @@ fn error_state(ui: &mut Ui, title: &str, error: &str) -> bool {
             .inner
             .action_clicked
     })
+}
+
+/// User-facing error text: an Arabic wrapper saying what failed, then
+/// nawa's own message, with its causes demoted to a secondary detail
+/// section. `error` is already human text (see `nawa::NawaError`) — the
+/// raw JSON error document never reaches this string.
+fn user_error(wrapper: &str, error: &NawaError) -> String {
+    format!("{wrapper}\n\n{}", error_detail(error))
+}
+
+/// nawa's message plus its causes as a secondary «التفاصيل» section, for
+/// surfaces whose Arabic wrapper is a separate title (error states).
+fn error_detail(error: &NawaError) -> String {
+    let mut text = error.message().to_string();
+    if !error.causes().is_empty() {
+        text.push_str("\n\nالتفاصيل:");
+        for cause in error.causes() {
+            text.push_str(&format!("\n• {cause}"));
+        }
+    }
+    text
 }
 
 fn empty_state(ui: &mut Ui, title: &str, description: &str, action: Option<&str>) {
@@ -3227,5 +3251,37 @@ mod layout_tests {
                 "width={width} count={count} spanned={spanned}"
             );
         }
+    }
+
+    #[test]
+    fn user_error_wraps_nawa_message_in_arabic_without_raw_json() {
+        // The exact document real nawa emits (sorted keys), which used to
+        // reach the user verbatim.
+        let error = crate::nawa::parse_error(
+            "{\"error\":{\"causes\":[\"disk full\"],\"message\":\"install curl\"},\"schema\":1}",
+            None,
+            Some(1),
+        );
+        let shown = user_error("فشل التثبيت.", &error);
+        assert!(shown.starts_with("فشل التثبيت."), "{shown}");
+        assert!(shown.contains("install curl"), "{shown}");
+        assert!(shown.contains("التفاصيل:"), "{shown}");
+        assert!(shown.contains("disk full"), "{shown}");
+        for raw in ["{", "}", "\"schema\"", "\"error\"", "\"causes\"", "\"message\""] {
+            assert!(!shown.contains(raw), "raw JSON {raw} leaked: {shown}");
+        }
+
+        // Error states carry the Arabic wrapper as their title; the
+        // detail under it is the same human text without the wrapper.
+        let detail = error_detail(&error);
+        assert!(detail.starts_with("install curl"), "{detail}");
+        assert!(!detail.contains('{'), "{detail}");
+    }
+
+    #[test]
+    fn user_error_without_causes_has_no_detail_section() {
+        let error = crate::nawa::parse_error("pkexec: authorization failed\n", None, Some(126));
+        let shown = user_error("فشلت الإزالة.", &error);
+        assert_eq!(shown, "فشلت الإزالة.\n\npkexec: authorization failed");
     }
 }
