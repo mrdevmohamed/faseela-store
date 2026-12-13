@@ -40,6 +40,8 @@ cargo run --release
 | المتغير | المعنى |
 | --- | --- |
 | `FASEELA_STORE_NAWA_BIN` | مسار ملف `nawa` التنفيذي (الافتراضي: `nawa` من `PATH`، أو `/usr/bin/nawa` عند التنفيذ عبر pkexec) |
+| `FASEELA_STORE_FLATPAK_BIN` | مسار ملف `flatpak` التنفيذي (الافتراضي: `flatpak` من `PATH`) |
+| `FASEELA_STORE_FLATPAK_REMOTE` | اسم مصدر Flatpak (الافتراضي: `flathub`) |
 | `FASEELA_STORE_PKEXEC=0` | تعطيل `pkexec`: تنفيذ عمليات التعديل مباشرة بدون طلب صلاحيات. للتطوير والاختبار فقط (مثلًا مع `tools/fake-nawa`) — لا تستخدمه على نظام حقيقي |
 
 مثال للتشغيل التجريبي بدون nawa حقيقي وبدون صلاحيات، باستخدام المحاكي
@@ -47,6 +49,7 @@ cargo run --release
 
 ```sh
 FASEELA_STORE_NAWA_BIN=$PWD/tools/fake-nawa FASEELA_STORE_PKEXEC=0 \
+  FASEELA_STORE_FLATPAK_BIN=$PWD/tools/fake-flatpak \
   cargo run --release
 ```
 
@@ -142,6 +145,8 @@ cargo run --release
 | Variable | Meaning |
 | --- | --- |
 | `FASEELA_STORE_NAWA_BIN` | Path to the `nawa` executable (default: `nawa` from `PATH`, or `/usr/bin/nawa` when run through pkexec) |
+| `FASEELA_STORE_FLATPAK_BIN` | Path to the `flatpak` binary (default: `flatpak` from `PATH`) |
+| `FASEELA_STORE_FLATPAK_REMOTE` | Flatpak remote name (default: `flathub`) |
 | `FASEELA_STORE_PKEXEC=0` | Disable `pkexec`: run mutations directly without an admin prompt. Development/testing only (e.g. with `tools/fake-nawa`) — never on a real system |
 
 Try it without a real nawa and without privileges, using the bundled
@@ -149,6 +154,7 @@ shim (realistic fake data, meant for screenshots):
 
 ```sh
 FASEELA_STORE_NAWA_BIN=$PWD/tools/fake-nawa FASEELA_STORE_PKEXEC=0 \
+  FASEELA_STORE_FLATPAK_BIN=$PWD/tools/fake-flatpak \
   cargo run --release
 ```
 

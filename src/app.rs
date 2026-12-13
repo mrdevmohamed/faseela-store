@@ -33,6 +33,7 @@ use faseela_ui::{
 };
 
 use crate::{
+    flatpak::{self, FlatpakAction, FlatpakApp, FlatpakError, FlatpakInfo},
     i18n::{self, Lang},
     mark,
     nawa::{
@@ -55,6 +56,7 @@ pub enum Page {
     Apps,
     Installed,
     Updates,
+    Flathub,
 }
 
 impl Page {
@@ -64,6 +66,7 @@ impl Page {
             Page::Apps => 1,
             Page::Installed => 2,
             Page::Updates => 3,
+            Page::Flathub => 4,
         }
     }
 }
@@ -74,6 +77,7 @@ pub struct CliArgs {
     pub page: Page,
     pub theme: Option<ThemePreset>,
     pub package: Option<String>,
+    pub flatpak_package: Option<String>,
     pub search: Option<String>,
     pub lang: Option<Lang>,
     /// Initial window size (`--size WIDTHxHEIGHT`), for screenshots.
@@ -166,13 +170,13 @@ impl OwnAction {
 }
 
 /// One asynchronously loaded value: last good data, plus loading/error.
-struct Resource<T> {
+struct Resource<T, E = NawaError> {
     data: Option<T>,
     loading: bool,
-    error: Option<NawaError>,
+    error: Option<E>,
 }
 
-impl<T> Default for Resource<T> {
+impl<T, E> Default for Resource<T, E> {
     fn default() -> Self {
         Self {
             data: None,
@@ -182,13 +186,13 @@ impl<T> Default for Resource<T> {
     }
 }
 
-impl<T> Resource<T> {
+impl<T, E> Resource<T, E> {
     fn begin(&mut self) {
         self.loading = true;
         self.error = None;
     }
 
-    fn finish(&mut self, result: Result<T, NawaError>) {
+    fn finish(&mut self, result: Result<T, E>) {
         self.loading = false;
         match result {
             Ok(data) => {
@@ -224,6 +228,21 @@ enum Msg {
         names: Vec<String>,
         result: Result<(), NawaError>,
     },
+    FlatpakCatalog {
+        term: String,
+        result: Result<Vec<FlatpakApp>, FlatpakError>,
+    },
+    FlatpakInfo {
+        id: String,
+        result: Result<FlatpakInfo, FlatpakError>,
+    },
+    FlatpakInstalled(Result<Vec<FlatpakApp>, FlatpakError>),
+    FlatpakUpdates(Result<Vec<FlatpakApp>, FlatpakError>),
+    FlatpakRunDone {
+        action: OwnAction,
+        ids: Vec<String>,
+        result: Result<(), FlatpakError>,
+    },
 }
 
 /// What the home section is showing.
@@ -246,6 +265,29 @@ struct Detail {
     error: Option<NawaError>,
 }
 
+/// The open Flathub detail page.
+struct FlatpakDetail {
+    id: String,
+    section: usize,
+    info: Option<FlatpakInfo>,
+    loading: bool,
+    error: Option<FlatpakError>,
+}
+
+/// A Flathub mutation waiting for confirmation.
+struct PendingFlatpak {
+    action: OwnAction,
+    ids: Vec<String>,
+    names: Vec<String>,
+}
+
+/// Which backend a running mutation belongs to (for refresh routing).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Nawa,
+    Flatpak,
+}
+
 /// A plan waiting for the user's confirmation in a dialog.
 struct PendingPlan {
     action: OwnAction,
@@ -255,6 +297,8 @@ struct PendingPlan {
 
 /// A confirmed plan currently executing, shown in a progress dialog.
 struct Running {
+    #[allow(dead_code)] // refresh routing is by message type today
+    source: Source,
     action: OwnAction,
     names: Vec<String>,
     step_label: Option<String>,
@@ -282,6 +326,11 @@ enum UiAction {
     RefreshInstalled,
     RetryOutdated,
     RefreshOutdated,
+    OpenFlatpakDetail(String),
+    RetryFlatpakDetail,
+    FlatpakConfirm(OwnAction, Vec<String>, Vec<String>),
+    RetryFlatpakCatalog,
+    RefreshFlatpak,
 }
 
 pub struct StoreApp {
@@ -312,6 +361,12 @@ pub struct StoreApp {
     selected_updates: HashSet<String>,
 
     detail: Option<Detail>,
+    flatpak_catalog: Resource<Vec<FlatpakApp>, FlatpakError>,
+    flatpak_term: Option<String>,
+    flatpak_installed: Resource<Vec<FlatpakApp>, FlatpakError>,
+    flatpak_updates: Resource<Vec<FlatpakApp>, FlatpakError>,
+    flatpak_detail: Option<FlatpakDetail>,
+    pending_flatpak: Option<PendingFlatpak>,
     plan_loading: Option<(OwnAction, Vec<String>)>,
     pending_plan: Option<PendingPlan>,
     running: Option<Running>,
@@ -364,6 +419,12 @@ impl StoreApp {
             outdated: Resource::default(),
             selected_updates: HashSet::new(),
             detail: None,
+            flatpak_catalog: Resource::default(),
+            flatpak_term: None,
+            flatpak_installed: Resource::default(),
+            flatpak_updates: Resource::default(),
+            flatpak_detail: None,
+            pending_flatpak: None,
             plan_loading: None,
             pending_plan: None,
             running: None,
@@ -374,11 +435,19 @@ impl StoreApp {
         app.load_groups(&ctx);
         app.load_installed(&ctx);
         app.load_outdated(&ctx);
+        app.load_flatpak_installed(&ctx);
+        app.load_flatpak_updates(&ctx);
+        if app.selected == Page::Flathub.section_index() {
+            app.load_flatpak_catalog(&ctx, String::new());
+        }
         if let Some(term) = args.search {
             app.do_search(&ctx, term);
         }
         if let Some(package) = args.package {
             app.open_detail(&ctx, package);
+        }
+        if let Some(id) = args.flatpak_package {
+            app.open_flatpak_detail(&ctx, id);
         }
         app
     }
@@ -427,6 +496,101 @@ impl StoreApp {
         self.spawn(ctx, |tx| {
             let client = Client::from_env();
             let _ = tx.send(Msg::Outdated(client.outdated()));
+        });
+    }
+
+    fn load_flatpak_catalog(&mut self, ctx: &egui::Context, term: String) {
+        self.flatpak_catalog.begin();
+        self.flatpak_term = Some(term.clone());
+        self.spawn(ctx, move |tx| {
+            let client = flatpak::Client::from_env();
+            let result = if term.trim().is_empty() {
+                client.catalog()
+            } else {
+                client.search(term.trim())
+            };
+            let _ = tx.send(Msg::FlatpakCatalog { term, result });
+        });
+    }
+
+    fn load_flatpak_installed(&mut self, ctx: &egui::Context) {
+        if self.flatpak_installed.loading {
+            return;
+        }
+        self.flatpak_installed.begin();
+        self.spawn(ctx, |tx| {
+            let client = flatpak::Client::from_env();
+            let _ = tx.send(Msg::FlatpakInstalled(client.installed()));
+        });
+    }
+
+    fn load_flatpak_updates(&mut self, ctx: &egui::Context) {
+        if self.flatpak_updates.loading {
+            return;
+        }
+        self.flatpak_updates.begin();
+        self.spawn(ctx, |tx| {
+            let client = flatpak::Client::from_env();
+            let _ = tx.send(Msg::FlatpakUpdates(client.updates()));
+        });
+    }
+
+    fn open_flatpak_detail(&mut self, ctx: &egui::Context, id: String) {
+        self.flatpak_detail = Some(FlatpakDetail {
+            id: id.clone(),
+            section: self.selected,
+            info: None,
+            loading: true,
+            error: None,
+        });
+        self.load_flatpak_info(ctx, id);
+    }
+
+    fn load_flatpak_info(&mut self, ctx: &egui::Context, id: String) {
+        self.spawn(ctx, move |tx| {
+            let client = flatpak::Client::from_env();
+            let result = client.info(&id);
+            let _ = tx.send(Msg::FlatpakInfo { id, result });
+        });
+    }
+
+    fn start_flatpak_run(
+        &mut self,
+        ctx: &egui::Context,
+        action: OwnAction,
+        ids: Vec<String>,
+        names: Vec<String>,
+    ) {
+        self.running = Some(Running {
+            source: Source::Flatpak,
+            action,
+            names: names.clone(),
+            step_label: None,
+            fraction: None,
+            log: Vec::new(),
+        });
+        let tx = self.tx.clone();
+        let progress_tx = self.tx.clone();
+        let progress_ctx = ctx.clone();
+        let repaint_ctx = ctx.clone();
+        thread::spawn(move || {
+            let client = flatpak::Client::from_env();
+            let flatpak_action = match action {
+                OwnAction::Install => FlatpakAction::Install,
+                OwnAction::Remove => FlatpakAction::Remove,
+                OwnAction::Upgrade => FlatpakAction::Update,
+            };
+            let mut on_line = |line: String| {
+                let _ = progress_tx.send(Msg::Progress(Progress::Line(line)));
+                progress_ctx.request_repaint();
+            };
+            let result = client.run(flatpak_action, &ids, &mut on_line);
+            let _ = tx.send(Msg::FlatpakRunDone {
+                action,
+                ids,
+                result,
+            });
+            repaint_ctx.request_repaint();
         });
     }
 
@@ -482,6 +646,7 @@ impl StoreApp {
     /// Execute a confirmed plan, streaming progress into the dialog.
     fn start_run(&mut self, ctx: &egui::Context, action: OwnAction, names: Vec<String>) {
         self.running = Some(Running {
+            source: Source::Nawa,
             action,
             names: names.clone(),
             step_label: None,
@@ -628,6 +793,65 @@ impl StoreApp {
                         }
                     }
                 }
+                Msg::FlatpakCatalog { term, result } => {
+                    if self.flatpak_term.as_deref() == Some(term.as_str()) {
+                        self.flatpak_catalog.finish(result);
+                    }
+                }
+                Msg::FlatpakInfo { id, result } => {
+                    if let Some(detail) = &mut self.flatpak_detail
+                        && detail.id == id
+                    {
+                        detail.loading = false;
+                        match result {
+                            Ok(info) => {
+                                detail.info = Some(info);
+                                detail.error = None;
+                            }
+                            Err(error) => detail.error = Some(error),
+                        }
+                    }
+                }
+                Msg::FlatpakInstalled(result) => self.flatpak_installed.finish(result),
+                Msg::FlatpakUpdates(result) => self.flatpak_updates.finish(result),
+                Msg::FlatpakRunDone {
+                    action,
+                    ids,
+                    result,
+                } => {
+                    let names = self
+                        .running
+                        .take()
+                        .map(|running| running.names)
+                        .unwrap_or_else(|| ids.clone());
+                    match result {
+                        Ok(()) => {
+                            self.toasts.push(
+                                Toast::new(ToastTone::Success, tx(action.success_title()))
+                                    .message(tx(&names.join(i18n::strings().list_separator))),
+                            );
+                        }
+                        Err(error) => {
+                            self.toasts
+                                .push(Toast::new(ToastTone::Error, tx(action.failure_title())));
+                            let wrapper = format!("{}.", action.failure_title());
+                            self.error_dialog =
+                                Some(user_error_flatpak(&wrapper, &error, self.lang));
+                        }
+                    }
+                    self.load_flatpak_installed(ctx);
+                    self.load_flatpak_updates(ctx);
+                    if let Some(detail) = &mut self.flatpak_detail {
+                        detail.loading = true;
+                        let id = detail.id.clone();
+                        self.load_flatpak_info(ctx, id);
+                    }
+                    if self.selected == Page::Flathub.section_index()
+                        && let Some(term) = self.flatpak_term.clone()
+                    {
+                        self.load_flatpak_catalog(ctx, term);
+                    }
+                }
             }
         }
     }
@@ -635,7 +859,10 @@ impl StoreApp {
     fn apply(&mut self, ctx: &egui::Context, action: UiAction) {
         match action {
             UiAction::OpenDetail(name) => self.open_detail(ctx, name),
-            UiAction::Back => self.detail = None,
+            UiAction::Back => {
+                self.detail = None;
+                self.flatpak_detail = None;
+            }
             UiAction::RetryDetail => {
                 if let Some(detail) = &mut self.detail {
                     detail.loading = true;
@@ -659,6 +886,14 @@ impl StoreApp {
             UiAction::SelectSection(index) => {
                 self.selected = index;
                 self.detail = None;
+                self.flatpak_detail = None;
+                if index == Page::Flathub.section_index()
+                    && self.flatpak_catalog.data.is_none()
+                    && !self.flatpak_catalog.loading
+                {
+                    let term = self.search_query.trim().to_owned();
+                    self.load_flatpak_catalog(ctx, term);
+                }
                 if index == Page::Home.section_index() && self.home_view != HomeView::Results {
                     self.home_view = HomeView::Overview;
                 }
@@ -678,7 +913,12 @@ impl StoreApp {
             UiAction::SearchNow => {
                 self.search_debounce = None;
                 let term = self.search_query.trim().to_owned();
-                self.do_search(ctx, term);
+                if self.selected == Page::Flathub.section_index() {
+                    self.flatpak_detail = None;
+                    self.load_flatpak_catalog(ctx, term);
+                } else {
+                    self.do_search(ctx, term);
+                }
             }
             UiAction::RetryGroups => self.load_groups(ctx),
             UiAction::RetrySearch => {
@@ -690,6 +930,30 @@ impl StoreApp {
             }
             UiAction::RetryInstalled | UiAction::RefreshInstalled => self.load_installed(ctx),
             UiAction::RetryOutdated | UiAction::RefreshOutdated => self.load_outdated(ctx),
+            UiAction::OpenFlatpakDetail(id) => self.open_flatpak_detail(ctx, id),
+            UiAction::RetryFlatpakDetail => {
+                if let Some(detail) = &mut self.flatpak_detail {
+                    detail.loading = true;
+                    detail.error = None;
+                    let id = detail.id.clone();
+                    self.load_flatpak_info(ctx, id);
+                }
+            }
+            UiAction::FlatpakConfirm(action, ids, names) => {
+                if self.running.is_none() {
+                    self.pending_flatpak = Some(PendingFlatpak { action, ids, names });
+                }
+            }
+            UiAction::RetryFlatpakCatalog => {
+                let term = self.flatpak_term.clone().unwrap_or_default();
+                self.load_flatpak_catalog(ctx, term);
+            }
+            UiAction::RefreshFlatpak => {
+                self.load_flatpak_installed(ctx);
+                self.load_flatpak_updates(ctx);
+                let term = self.flatpak_term.clone().unwrap_or_default();
+                self.load_flatpak_catalog(ctx, term);
+            }
         }
     }
 
@@ -713,6 +977,17 @@ impl StoreApp {
         {
             self.detail = None;
         }
+        if self
+            .flatpak_detail
+            .as_ref()
+            .is_some_and(|detail| detail.section != selected)
+        {
+            self.flatpak_detail = None;
+        }
+        if self.flatpak_detail.is_some() {
+            self.flatpak_detail_page(ui);
+            return;
+        }
         if self.detail.is_some() {
             self.detail_page(ui);
             return;
@@ -721,6 +996,7 @@ impl StoreApp {
             1 => self.apps_page(ui),
             2 => self.installed_page(ui),
             3 => self.updates_page(ui),
+            4 => self.flathub_page(ui),
             _ => self.home_page(ui),
         }
     }
@@ -1129,6 +1405,8 @@ impl StoreApp {
                         }
                         ui.add_space(6.0);
                         ui.with_layout(wrap_layout(ui), |ui| {
+                            let label = tx(s().faseela_source);
+                            Badge::new(&label, BadgeTone::Neutral).show(ui);
                             if info.installed {
                                 let label = tx(s().installed_badge);
                                 Badge::new(&label, BadgeTone::Success).show(ui);
@@ -1349,6 +1627,267 @@ impl StoreApp {
         }
     }
 
+    /// Flathub catalog page: browse the whole remote, or search results
+    /// when the top search box holds a term. Source is labeled on the
+    /// page and on every card; Faseela-repo apps stay on Home/Apps.
+    fn flathub_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let mut action: Option<UiAction> = None;
+        let busy = self.busy();
+
+        page_title(ui, s().flathub, tokens);
+        ui.label(
+            RichText::new(tx(s().flathub_desc))
+                .small()
+                .color(tokens.muted_text),
+        );
+        ui.add_space(6.0);
+        direction::horizontal(ui, |ui| {
+            let label = tx(s().flathub_source);
+            Badge::new(&label, BadgeTone::Neutral).show(ui);
+            if Button::new(tx(s().refresh_list))
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .icon_vector(Icon::Refresh)
+                .enabled(!self.flatpak_catalog.loading)
+                .show(ui)
+                .clicked()
+            {
+                action = Some(UiAction::RefreshFlatpak);
+            }
+            if self.flatpak_catalog.loading {
+                let label = tx(s().loading_flathub);
+                LoadingIndicator::new().label(&label).show(ui);
+            }
+        });
+        ui.add_space(12.0);
+
+        let apps = self.flatpak_catalog.data.take();
+        if self.flatpak_catalog.loading && apps.is_none() {
+            loading_row(ui, s().loading_flathub);
+        } else if let Some(error) = &self.flatpak_catalog.error {
+            if error_state_text(
+                ui,
+                s().flathub_failed,
+                &format!(
+                    "{}\n\n{}",
+                    tx(s().flathub_offline_desc),
+                    error_detail_flatpak(error, i18n::current())
+                ),
+            ) {
+                action = Some(UiAction::RetryFlatpakCatalog);
+            }
+        } else if let Some(apps) = &apps {
+            if apps.is_empty() {
+                empty_state(ui, s().no_flathub_results, s().no_results_desc, None);
+            } else {
+                ui.label(
+                    RichText::new(tx(&counted(
+                        s().flathub_count_one,
+                        s().flathub_count,
+                        apps.len(),
+                    )))
+                    .small()
+                    .color(tokens.muted_text),
+                );
+                ui.add_space(8.0);
+                let page_width = ui.available_width();
+                let columns = grid_columns(page_width, 196.0, 6);
+                let shown: Vec<&FlatpakApp> = apps.iter().take(MAX_ROWS).collect();
+                for chunk in shown.chunks(columns) {
+                    let card_width = row_card_width(page_width, chunk.len(), 196.0, 6);
+                    direction::horizontal(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (position, app) in chunk.iter().enumerate() {
+                            if position > 0 {
+                                ui.add_space(CARD_GAP);
+                            }
+                            match flatpak_card(ui, card_width, app, busy, tokens, palette) {
+                                CardAction::Open => {
+                                    action = Some(UiAction::OpenFlatpakDetail(app.id.clone()));
+                                }
+                                CardAction::Install => {
+                                    action = Some(UiAction::FlatpakConfirm(
+                                        OwnAction::Install,
+                                        vec![app.id.clone()],
+                                        vec![app.name.clone()],
+                                    ));
+                                }
+                                CardAction::None => {}
+                            }
+                        }
+                    });
+                    ui.add_space(CARD_GAP);
+                }
+                if apps.len() > MAX_ROWS {
+                    ui.label(
+                        RichText::new(tx(&fill(
+                            s().showing_first_flathub,
+                            &[
+                                ("shown", &MAX_ROWS.to_string()),
+                                ("total", &apps.len().to_string()),
+                            ],
+                        )))
+                        .small()
+                        .color(tokens.muted_text),
+                    );
+                }
+            }
+        }
+        self.flatpak_catalog.data = apps;
+        if let Some(action) = action {
+            self.apply(&ctx, action);
+        }
+    }
+
+    /// Flathub app detail: header, source badge, primary action,
+    /// description/summary, and the facts flatpak reports.
+    fn flatpak_detail_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tokens = theme::active_tokens(&ctx);
+        let palette = Palette::from_tokens(tokens);
+        let mut action: Option<UiAction> = None;
+        let busy = self.busy();
+        let rtl = self.settings.rtl;
+        let detail = self
+            .flatpak_detail
+            .take()
+            .expect("flatpak_detail_page without detail");
+
+        direction::horizontal(ui, |ui| {
+            if Button::new(tx(s().back))
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Small)
+                .icon_vector(if rtl {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronLeft
+                })
+                .show(ui)
+                .clicked()
+            {
+                action = Some(UiAction::Back);
+            }
+        });
+        ui.add_space(10.0);
+
+        if detail.loading && detail.info.is_none() {
+            loading_row(ui, s().loading_package);
+        } else if let Some(error) = &detail.error {
+            if error_state_text(
+                ui,
+                s().package_failed,
+                &error_detail_flatpak(error, i18n::current()),
+            ) {
+                action = Some(UiAction::RetryFlatpakDetail);
+            }
+        } else if let Some(info) = &detail.info {
+            let app = &info.app;
+            panel(ui, palette, |ui| {
+                direction::horizontal(ui, |ui| {
+                    package_icon(ui, 88.0, &app.name, tokens);
+                    ui.add_space(8.0);
+                    let column_width = (ui.available_width() - 220.0).max(200.0);
+                    start_column(ui, column_width, |ui| {
+                        ui.label(
+                            RichText::new(display_text(&app.name))
+                                .size(26.0)
+                                .family(theme::semibold_family())
+                                .color(tokens.text),
+                        );
+                        if !app.summary.trim().is_empty() {
+                            ui.label(
+                                RichText::new(display_text(&app.summary)).color(tokens.muted_text),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        direction::horizontal(ui, |ui| {
+                            let label = tx(s().flathub_source);
+                            Badge::new(&label, BadgeTone::Neutral).show(ui);
+                            if app.installed {
+                                let label = tx(s().installed_state);
+                                Badge::new(&label, BadgeTone::Success).show(ui);
+                            }
+                        });
+                    });
+                    ui.with_layout(direction::trailing(ui), |ui| {
+                        start_column(ui, 180.0, |ui| {
+                            if app.installed {
+                                if Button::new(tx(s().remove))
+                                    .variant(ButtonVariant::Destructive)
+                                    .enabled(!busy)
+                                    .full_width()
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    action = Some(UiAction::FlatpakConfirm(
+                                        OwnAction::Remove,
+                                        vec![app.id.clone()],
+                                        vec![app.name.clone()],
+                                    ));
+                                }
+                            } else if Button::new(tx(s().install))
+                                .variant(ButtonVariant::Primary)
+                                .icon_vector(Icon::Download)
+                                .enabled(!busy)
+                                .full_width()
+                                .show(ui)
+                                .clicked()
+                            {
+                                action = Some(UiAction::FlatpakConfirm(
+                                    OwnAction::Install,
+                                    vec![app.id.clone()],
+                                    vec![app.name.clone()],
+                                ));
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(16.0);
+            let description = if info.description.trim().is_empty() {
+                &app.summary
+            } else {
+                &info.description
+            };
+            if !description.trim().is_empty() {
+                section_header(ui, &tx(s().description), None, tokens);
+                ui.add_space(6.0);
+                ui.label(RichText::new(display_text(description)).color(tokens.text));
+                ui.add_space(16.0);
+            }
+            section_header(ui, &tx(s().additional_info), None, tokens);
+            ui.add_space(6.0);
+            info_row(ui, s().app_id, &app.id, tokens);
+            info_row(ui, s().flathub_source, "Flathub", tokens);
+            if !app.version.is_empty() {
+                info_row(ui, s().version, &app.version, tokens);
+            }
+            if let Some(version) = &app.installed_version {
+                info_row(ui, s().installed_version, version, tokens);
+            }
+            if !info.license.is_empty() {
+                info_row(ui, s().license, &info.license, tokens);
+            }
+            if let Some(size) = &info.download_size {
+                info_row(ui, s().download_size_label, size, tokens);
+            }
+            if let Some(size) = &info.installed_size {
+                info_row(ui, s().installed_size, size, tokens);
+            }
+            if !info.runtime.is_empty() {
+                info_row(ui, s().runtime, &info.runtime, tokens);
+            }
+        }
+
+        self.flatpak_detail = Some(detail);
+        if let Some(action) = action {
+            self.apply(&ctx, action);
+        }
+    }
+
     fn installed_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let tokens = theme::active_tokens(&ctx);
@@ -1453,6 +1992,44 @@ impl StoreApp {
         }
 
         self.installed.data = installed;
+
+        ui.add_space(24.0);
+        section_header(ui, &tx(s().flathub_installed), None, tokens);
+        ui.add_space(8.0);
+        let flatpak_installed = self.flatpak_installed.data.take();
+        if self.flatpak_installed.loading && flatpak_installed.is_none() {
+            loading_row(ui, s().loading_installed);
+        } else if let Some(error) = &self.flatpak_installed.error {
+            if error_state_text(
+                ui,
+                s().installed_failed,
+                &error_detail_flatpak(error, i18n::current()),
+            ) {
+                action = Some(UiAction::RefreshFlatpak);
+            }
+        } else if let Some(apps) = &flatpak_installed {
+            if apps.is_empty() {
+                empty_state(ui, s().no_installed, s().flathub_desc, None);
+            } else {
+                for app in apps.iter().take(MAX_ROWS) {
+                    match flatpak_row(ui, app, busy, tokens, palette) {
+                        CardAction::Open => {
+                            action = Some(UiAction::OpenFlatpakDetail(app.id.clone()));
+                        }
+                        CardAction::Install => {
+                            action = Some(UiAction::FlatpakConfirm(
+                                OwnAction::Remove,
+                                vec![app.id.clone()],
+                                vec![app.name.clone()],
+                            ));
+                        }
+                        CardAction::None => {}
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+        }
+        self.flatpak_installed.data = flatpak_installed;
         if let Some(action) = action {
             self.apply(&ctx, action);
         }
@@ -1647,6 +2224,73 @@ impl StoreApp {
         }
 
         self.outdated.data = outdated;
+
+        ui.add_space(24.0);
+        section_header(ui, &tx(s().flathub_updates), None, tokens);
+        ui.add_space(8.0);
+        let flatpak_updates = self.flatpak_updates.data.take();
+        if self.flatpak_updates.loading && flatpak_updates.is_none() {
+            loading_row(ui, s().checking_updates);
+        } else if let Some(error) = &self.flatpak_updates.error {
+            if error_state_text(
+                ui,
+                s().updates_failed,
+                &error_detail_flatpak(error, i18n::current()),
+            ) {
+                action = Some(UiAction::RefreshFlatpak);
+            }
+        } else if let Some(apps) = &flatpak_updates {
+            if apps.is_empty() {
+                empty_state(ui, s().all_updated, s().all_updated_desc, None);
+            } else {
+                if Button::new(tx(s().update_flathub_all))
+                    .variant(ButtonVariant::Primary)
+                    .icon_vector(Icon::Download)
+                    .enabled(!busy)
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(UiAction::FlatpakConfirm(
+                        OwnAction::Upgrade,
+                        apps.iter().map(|app| app.id.clone()).collect(),
+                        apps.iter().map(|app| app.name.clone()).collect(),
+                    ));
+                }
+                ui.add_space(8.0);
+                for app in apps.iter().take(MAX_ROWS) {
+                    panel(ui, palette, |ui| {
+                        direction::horizontal(ui, |ui| {
+                            package_icon(ui, 44.0, &app.name, tokens);
+                            ui.add_space(4.0);
+                            let column_width = (ui.available_width() - 260.0).max(160.0);
+                            start_column(ui, column_width, |ui| {
+                                ui.label(
+                                    RichText::new(display_text(&app.name))
+                                        .size(15.0)
+                                        .family(theme::semibold_family())
+                                        .color(tokens.text),
+                                );
+                                let label = tx(s().flathub_source);
+                                Badge::new(&label, BadgeTone::Neutral).show(ui);
+                            });
+                            ui.with_layout(direction::trailing(ui), |ui| {
+                                let from = app.installed_version.as_deref().unwrap_or("");
+                                ui.label(
+                                    RichText::new(tx(&fill(
+                                        s().from_to,
+                                        &[("from", from), ("to", &app.version)],
+                                    )))
+                                    .small()
+                                    .color(tokens.muted_text),
+                                );
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            }
+        }
+        self.flatpak_updates.data = flatpak_updates;
         if let Some(action) = action {
             self.apply(&ctx, action);
         }
@@ -1660,6 +2304,7 @@ impl StoreApp {
 impl StoreApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.plan_dialog(ctx);
+        self.flatpak_confirm_dialog(ctx);
         self.running_dialog(ctx);
         self.error_dialog(ctx);
     }
@@ -1791,6 +2436,55 @@ impl StoreApp {
         // Dismissed (or a blocked plan closed): drop the plan, change nothing.
     }
 
+    fn flatpak_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_flatpak.take() else {
+            return;
+        };
+        let tokens = theme::active_tokens(ctx);
+        let title = tx(pending.action.confirm_title());
+        let cancel = tx(s().cancel);
+        let primary = tx(pending.action.verb());
+        let response = Dialog::new(&title)
+            .primary_label(&primary)
+            .secondary_label(&cancel)
+            .width(560.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tx(&fill(
+                        if pending.ids.len() == 1 {
+                            s().confirm_flathub_intro_one
+                        } else {
+                            s().confirm_flathub_intro
+                        },
+                        &[
+                            ("verb", pending.action.plan_verb()),
+                            ("count", &pending.ids.len().to_string()),
+                        ],
+                    )))
+                    .color(tokens.text),
+                );
+                ui.add_space(8.0);
+                for (id, name) in pending.ids.iter().zip(pending.names.iter()) {
+                    direction::horizontal(ui, |ui| {
+                        ui.label(
+                            RichText::new(display_text(name))
+                                .family(theme::semibold_family())
+                                .color(tokens.text),
+                        );
+                        ui.label(RichText::new(id).small().color(tokens.muted_text));
+                        let label = tx(s().flathub_source);
+                        Badge::new(&label, BadgeTone::Neutral).show(ui);
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        if response.confirmed {
+            self.start_flatpak_run(ctx, pending.action, pending.ids, pending.names);
+        } else if !response.closed() {
+            self.pending_flatpak = Some(pending);
+        }
+    }
+
     fn running_dialog(&mut self, ctx: &egui::Context) {
         let Some(running) = &self.running else {
             return;
@@ -1889,12 +2583,18 @@ impl StoreApp {
             .outdated
             .data
             .as_ref()
-            .map_or(0, |updates| updates.len());
-        let sections: [(Icon, &str, usize); 4] = [
+            .map_or(0, |updates| updates.len())
+            + self
+                .flatpak_updates
+                .data
+                .as_ref()
+                .map_or(0, |updates| updates.len());
+        let sections: [(Icon, &str, usize); 5] = [
             (Icon::App, s().home, 0),
             (Icon::Folder, s().categories, 0),
             (Icon::List, s().library, 0),
             (Icon::Download, s().updates, update_count),
+            (Icon::Star, s().flathub, 0),
         ];
         let mut action: Option<UiAction> = None;
 
@@ -1934,7 +2634,9 @@ impl StoreApp {
                         icon,
                         label,
                         badge,
-                        self.selected == index && self.detail.is_none(),
+                        self.selected == index
+                            && self.detail.is_none()
+                            && self.flatpak_detail.is_none(),
                         tokens,
                         palette,
                     ) {
@@ -1993,6 +2695,7 @@ impl StoreApp {
             1 => s().categories,
             2 => s().library,
             3 => s().updates,
+            4 => s().flathub,
             _ => s().home,
         };
         direction::horizontal(ui, |ui| {
@@ -2062,10 +2765,15 @@ impl eframe::App for StoreApp {
             if elapsed >= SEARCH_DEBOUNCE {
                 self.search_debounce = None;
                 let term = self.search_query.trim().to_owned();
-                if term.chars().count() >= 2
-                    && self.search_requested.as_deref() != Some(term.as_str())
-                {
-                    self.do_search(&ctx, term);
+                if term.chars().count() >= 2 {
+                    if self.selected == Page::Flathub.section_index() {
+                        if self.flatpak_term.as_deref() != Some(term.as_str()) {
+                            self.flatpak_detail = None;
+                            self.load_flatpak_catalog(&ctx, term);
+                        }
+                    } else if self.search_requested.as_deref() != Some(term.as_str()) {
+                        self.do_search(&ctx, term);
+                    }
                 }
             } else {
                 ctx.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
@@ -2795,8 +3503,13 @@ fn loading_row(ui: &mut Ui, label: &str) {
 
 /// Honest error state with a retry button. Returns true when retry is hit.
 fn error_state(ui: &mut Ui, title: &str, error: &NawaError) -> bool {
+    error_state_text(ui, title, &error_detail(error, i18n::current()))
+}
+
+/// Error state from already-human detail text (flatpak failures).
+fn error_state_text(ui: &mut Ui, title: &str, detail: &str) -> bool {
     let title = tx(title);
-    let description = display_text(&error_detail(error, i18n::current()));
+    let description = display_text(detail);
     let retry = tx(s().retry);
     // Boxed to the content width so EmptyState centers within it in RTL
     // instead of within the remaining-rect its vertical layout inherits.
@@ -2824,6 +3537,21 @@ fn user_error(wrapper: &str, error: &NawaError, lang: Lang) -> String {
 /// The message and causes stay as nawa wrote them; only the heading is
 /// localized.
 fn error_detail(error: &NawaError, lang: Lang) -> String {
+    let mut text = error.message().to_string();
+    if !error.causes().is_empty() {
+        text.push_str(&format!("\n\n{}:", lang.strings().details));
+        for cause in error.causes() {
+            text.push_str(&format!("\n• {cause}"));
+        }
+    }
+    text
+}
+
+fn user_error_flatpak(wrapper: &str, error: &FlatpakError, lang: Lang) -> String {
+    format!("{wrapper}\n\n{}", error_detail_flatpak(error, lang))
+}
+
+fn error_detail_flatpak(error: &FlatpakError, lang: Lang) -> String {
     let mut text = error.message().to_string();
     if !error.causes().is_empty() {
         text.push_str(&format!("\n\n{}:", lang.strings().details));
@@ -3427,6 +4155,118 @@ fn installed_row(
                 let label = tx(reason_label(reason));
                 Badge::new(&label, BadgeTone::Neutral).show(ui);
             }
+            ui.with_layout(direction::trailing(ui), |ui| {
+                if Button::new(tx(s().remove))
+                    .variant(ButtonVariant::Destructive)
+                    .size(ControlSize::Small)
+                    .icon_vector(Icon::Trash)
+                    .enabled(!busy)
+                    .show(ui)
+                    .clicked()
+                {
+                    action = CardAction::Install;
+                }
+                if Button::new(tx(s().open))
+                    .variant(ButtonVariant::Outline)
+                    .size(ControlSize::Small)
+                    .show(ui)
+                    .clicked()
+                {
+                    action = CardAction::Open;
+                }
+            });
+        });
+    });
+    action
+}
+
+/// Flathub catalog card: same rhythm as `search_card`, with the source
+/// labeled on the card so Flathub apps never masquerade as repo apps.
+fn flatpak_card(
+    ui: &mut Ui,
+    width: f32,
+    app: &FlatpakApp,
+    busy: bool,
+    tokens: ThemeTokens,
+    palette: Palette,
+) -> CardAction {
+    let (clicked, button) = fixed_card(ui, width, 252.0, tokens, palette, |ui| {
+        package_icon(ui, 58.0, &app.name, tokens);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(display_text(&truncate(&app.name, 24)))
+                .size(15.5)
+                .family(theme::semibold_family())
+                .color(tokens.text),
+        );
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 30.0),
+            Layout::top_down(direction::start_align(ui)),
+            |ui| {
+                ui.label(
+                    RichText::new(display_text(&truncate(&app.summary, 72)))
+                        .small()
+                        .color(tokens.muted_text),
+                );
+            },
+        );
+        direction::horizontal(ui, |ui| {
+            ui.label(RichText::new(&app.version).small().color(tokens.muted_text));
+            let label = tx(s().flathub_source);
+            Badge::new(&label, BadgeTone::Neutral).show(ui);
+        });
+        ui.add_space(8.0);
+        card_price_line(ui, app.installed, tokens);
+        let spacer = (ui.available_height() - 34.0).max(10.0);
+        ui.add_space(spacer);
+        card_action_button(ui, app.installed, busy)
+    });
+    match button {
+        CardAction::None if clicked => CardAction::Open,
+        other => other,
+    }
+}
+
+/// Installed Flathub row (library). `CardAction::Install` means "remove".
+fn flatpak_row(
+    ui: &mut Ui,
+    app: &FlatpakApp,
+    busy: bool,
+    tokens: ThemeTokens,
+    palette: Palette,
+) -> CardAction {
+    let mut action = CardAction::None;
+    panel(ui, palette, |ui| {
+        direction::horizontal(ui, |ui| {
+            package_icon(ui, 48.0, &app.name, tokens);
+            ui.add_space(4.0);
+            let column_width = (ui.available_width() - 330.0).max(140.0);
+            start_column(ui, column_width, |ui| {
+                let name_response = ui.add(
+                    egui::Label::new(
+                        RichText::new(display_text(&app.name))
+                            .size(15.0)
+                            .family(theme::semibold_family())
+                            .color(tokens.text),
+                    )
+                    .selectable(false)
+                    .sense(Sense::click()),
+                );
+                if name_response.clicked() {
+                    action = CardAction::Open;
+                }
+                let mut meta = app.version.clone();
+                if let Some(size) = &app.size {
+                    meta = format!("{meta} · {size}");
+                }
+                ui.label(
+                    RichText::new(display_text(&meta))
+                        .small()
+                        .color(tokens.muted_text),
+                );
+            });
+            let label = tx(s().flathub_source);
+            Badge::new(&label, BadgeTone::Neutral).show(ui);
             ui.with_layout(direction::trailing(ui), |ui| {
                 if Button::new(tx(s().remove))
                     .variant(ButtonVariant::Destructive)
