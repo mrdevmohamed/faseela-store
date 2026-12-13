@@ -261,6 +261,30 @@ define_strings! {
     // tree's directory slug (English, e.g. "browser"); these are the
     // store's presentation labels for the known slugs. An unknown slug
     // passes through verbatim (data-owned).
+    flathub: "Flathub", "Flathub";
+    flathub_source: "المصدر: Flathub", "Source: Flathub";
+    faseela_source: "المصدر: مستودع فاسيلا", "Source: Faseela repository";
+    flathub_desc: "تطبيقات عالمية من Flathub، تُثبّت عبر Flatpak.",
+        "Global applications from Flathub, installed via Flatpak.";
+    loading_flathub: "جارٍ تحميل كتالوج Flathub…", "Loading the Flathub catalog…";
+    flathub_failed: "تعذّر تحميل Flathub", "Couldn't load Flathub";
+    flathub_offline_desc: "تحقق من الاتصال بالإنترنت ثم أعد المحاولة.",
+        "Check your internet connection and try again.";
+    no_flathub_results: "لا تطبيقات مطابقة في Flathub", "No matching Flathub apps";
+    flathub_count: "{count} تطبيق في Flathub", "{count} Flathub apps";
+    flathub_count_one: "{count} تطبيق في Flathub", "{count} Flathub app";
+    showing_first_flathub: "يُعرض أول {shown} تطبيق من {total}. استخدم البحث للوصول إلى الباقي.",
+        "Showing the first {shown} of {total} apps. Use search to reach the rest.";
+    flathub_installed: "تطبيقات Flathub المثبتة", "Installed Flathub apps";
+    flathub_updates: "تحديثات Flathub", "Flathub updates";
+    update_flathub_all: "تحديث تطبيقات Flathub", "Update Flathub apps";
+    confirm_flathub_intro: "سيقوم Flatpak بتنفيذ {verb} على {count} تطبيق من Flathub:",
+        "Flatpak will {verb} {count} Flathub apps:";
+    confirm_flathub_intro_one: "سيقوم Flatpak بتنفيذ {verb} على {count} تطبيق من Flathub:",
+        "Flatpak will {verb} {count} Flathub app:";
+    download_size_label: "حجم التنزيل", "Download size";
+    runtime: "بيئة التشغيل", "Runtime";
+    app_id: "معرّف التطبيق", "Application ID";
     cat_base: "الأساسيات", "Base";
     cat_boot: "الإقلاع", "Boot";
     cat_browser: "المتصفحات", "Browsers";

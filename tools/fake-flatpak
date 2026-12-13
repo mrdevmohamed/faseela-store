@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""fake-flatpak — shim emulating the flatpak CLI subset the store uses.
+
+For Faseela Store screenshots and UI development without a real
+Flathub remote:
+
+    FASEELA_STORE_FLATPAK_BIN=$PWD/tools/fake-flatpak
+
+All data is invented-but-plausible; nothing is installed or removed.
+Mirrors the store's contract: tab-separated --columns rows for
+remote-ls/search/list, a "Name - Summary" + key:value block for
+(remote-)info, human progress lines for mutations, and
+"No matches found" on stderr with exit 1 for an empty search.
+"""
+
+import sys
+
+# id, name, summary, version, installed version or None, size
+APPS = [
+    ("org.gnome.Calculator", "Calculator",
+     "Perform arithmetic calculations", "47.1", "47.0", "12.3 MB"),
+    ("org.gnome.TextEditor", "Text Editor",
+     "Edit text files", "47.1", None, "9.8 MB"),
+    ("org.mozilla.firefox", "Firefox",
+     "Fast, secure web browser", "145.0", None, "312 MB"),
+    ("org.videolan.VLC", "VLC",
+     "Media player supporting almost every format", "3.0.21", "3.0.21",
+     "118 MB"),
+    ("org.telegram.desktop", "Telegram Desktop",
+     "Official Telegram desktop client", "6.2.3", None, "148 MB"),
+]
+
+
+def rows(apps, extra=None):
+    for app in apps:
+        cols = [app[1], app[2], app[0], app[3], "stable"]
+        if extra:
+            cols += extra(app)
+        print("\t".join(cols))
+
+
+def info(app):
+    print(f"{app[1]} - {app[2]}")
+    print()
+    print(f"           ID: {app[0]}")
+    print(f"      Version: {app[3]}")
+    print("       Branch: stable")
+    print("      License: GPL-3.0-or-later")
+    print("     Download: 1.2 MB")
+    print(f"    Installed: {app[5]}")
+    print("      Runtime: org.gnome.Platform/x86_64/47")
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--columns=")]
+    if not args:
+        return 1
+    verb, rest = args[0], args[1:]
+    if verb == "remote-ls" and "--updates" in rest:
+        rows([a for a in APPS if a[4] and a[4] != a[3]])
+        return 0
+    if verb == "remote-ls":
+        rows(APPS)
+        return 0
+    if verb == "search":
+        term = rest[-1].lower() if rest else ""
+        hits = [a for a in APPS if term in a[1].lower() or term in a[0].lower()]
+        if not hits:
+            print("No matches found", file=sys.stderr)
+            return 1
+        rows(hits, extra=lambda app: ["flathub"])
+        return 0
+    if verb == "list":
+        rows([a for a in APPS if a[4]],
+             extra=lambda app: ["flathub", app[5]])
+        return 0
+    if verb in ("info", "remote-info"):
+        app_id = rest[-1]
+        for app in APPS:
+            if app[0] == app_id and (verb == "remote-info" or app[4]):
+                info(app)
+                return 0
+        print(f"error: {app_id} not installed", file=sys.stderr)
+        return 1
+    if verb in ("install", "uninstall", "update"):
+        print("Installing…")
+        print("Installation complete.")
+        return 0
+    print(f"error: unknown command {verb}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

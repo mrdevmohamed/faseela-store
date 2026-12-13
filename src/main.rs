@@ -4,6 +4,7 @@
 //! delegated to the `nawa` client module on background threads (see `app`).
 
 mod app;
+mod flatpak;
 mod i18n;
 mod mark;
 mod nawa;
@@ -77,6 +78,7 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
                         "apps" => Page::Apps,
                         "installed" => Page::Installed,
                         "updates" => Page::Updates,
+                        "flathub" => Page::Flathub,
                         _ => Page::Home,
                     };
                 }
@@ -90,6 +92,7 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
                 }
             }
             "--package" => args.package = value(&mut iter),
+            "--flatpak" => args.flatpak_package = value(&mut iter),
             "--size" => {
                 if let Some(size) = value(&mut iter)
                     && let Some((width, height)) = size.split_once('x')
@@ -106,9 +109,9 @@ fn parse_args(argv: Vec<String>) -> CliArgs {
             }
             "--help" | "-h" => {
                 println!(
-                    "faseela-store [--page home|apps|installed|updates] \
+                    "faseela-store [--page home|apps|installed|updates|flathub] \
                      [--theme light|dark] [--lang ar|en] [--package NAME] \
-                     [--search TERM] [--size WIDTHxHEIGHT]"
+                     [--search TERM] [--flatpak APPID] [--size WIDTHxHEIGHT]"
                 );
                 std::process::exit(0);
             }
