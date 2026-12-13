@@ -4,11 +4,20 @@
 //! (`/usr/share/flatpak/remotes.d/flathub.flatpakrepo`) in every flavor,
 //! so this module only drives the CLI: tab-separated `--columns` output
 //! for catalog/search/installed/updates, `remote-info` for details, and
-//! streamed `install`/`uninstall`/`update` for mutations. System
-//! installations authorize through flatpak's own polkit system helper —
-//! the same password dialog family as nawa's pkexec path — so the store
-//! never elevates itself. No data is invented: offline or missing-remote
-//! failures surface as [`FlatpakError`] with flatpak's own message.
+//! streamed `install`/`uninstall`/`update` for mutations. Reads stay
+//! unprivileged; mutations run through `pkexec` (unless disabled), the
+//! same path nawa mutations take. They cannot rely on flatpak's own
+//! polkit system helper: the store spawns the CLI with no tty and
+//! `-y`, so the helper may not interact and refuses every deploy
+//! ("Flatpak system operation Deploy not allowed for user", no dialog
+//! ever shown). Under pkexec flatpak runs as root against the explicit
+//! `--system` installation (`/var/lib/flatpak`): the Flathub descriptor
+//! in `/usr/share/flatpak/remotes.d/` and the system remote config are
+//! exactly what root reads, root's `HOME`/user installation is never
+//! the target, and polkit shows the usual admin prompt (dialogless on
+//! the live session's empty password, a password prompt once
+//! installed). No data is invented: offline or missing-remote failures
+//! surface as [`FlatpakError`] with flatpak's own message.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -86,6 +95,7 @@ impl std::fmt::Display for FlatpakError {
 pub struct Client {
     bin: PathBuf,
     remote: String,
+    use_pkexec: bool,
 }
 
 struct Captured {
@@ -98,7 +108,9 @@ const APP_COLUMNS: &str = "name,description,application,version,branch";
 
 impl Client {
     /// Binary from `FASEELA_STORE_FLATPAK_BIN` (default `flatpak`),
-    /// remote from `FASEELA_STORE_FLATPAK_REMOTE` (default `flathub`).
+    /// remote from `FASEELA_STORE_FLATPAK_REMOTE` (default `flathub`),
+    /// pkexec enabled unless `FASEELA_STORE_PKEXEC=0` (the same toggle
+    /// as nawa mutations, so the fake-flatpak dev flow stays promptless).
     pub fn from_env() -> Self {
         let bin = std::env::var_os("FASEELA_STORE_FLATPAK_BIN")
             .filter(|value| !value.is_empty())
@@ -108,7 +120,14 @@ impl Client {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "flathub".to_string());
-        Client { bin, remote }
+        let use_pkexec = std::env::var_os("FASEELA_STORE_PKEXEC")
+            .map(|value| value != "0")
+            .unwrap_or(true);
+        Client {
+            bin,
+            remote,
+            use_pkexec,
+        }
     }
 
     /// Whole Flathub app catalog: `remote-ls <remote> --app`.
@@ -204,8 +223,9 @@ impl Client {
     }
 
     /// Apply install/remove/update to `ids` (empty update = all),
-    /// streaming human progress lines. System scope: flatpak's polkit
-    /// helper asks for the password when one is needed.
+    /// streaming human progress lines. Runs through pkexec when
+    /// enabled: `pkexec /usr/bin/flatpak install --system -y flathub …`
+    /// (see the module docs for why flatpak's own helper cannot ask).
     pub fn run(
         &self,
         action: FlatpakAction,
@@ -215,8 +235,8 @@ impl Client {
         if action != FlatpakAction::Update && ids.is_empty() {
             return Err(FlatpakError::new("no applications specified"));
         }
-        let args = run_args(action, &self.remote, ids);
-        let mut child = Command::new(&self.bin)
+        let (program, args) = self.run_command(action, ids);
+        let mut child = Command::new(&program)
             .args(&args)
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
@@ -224,7 +244,7 @@ impl Client {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| {
-                FlatpakError::new(format!("failed to run {}: {err}", self.bin.display()))
+                FlatpakError::new(format!("failed to run {}: {err}", program.display()))
             })?;
         let stdout_pipe = child.stdout.take();
         let stdout_thread = std::thread::spawn(move || {
@@ -241,7 +261,7 @@ impl Client {
             let _ = pipe.read_to_string(&mut stderr);
         }
         let status = child.wait().map_err(|err| {
-            FlatpakError::new(format!("failed to wait for {}: {err}", self.bin.display()))
+            FlatpakError::new(format!("failed to wait for {}: {err}", program.display()))
         })?;
         for line in stdout_thread.join().unwrap_or_default() {
             let line = strip_ansi(&line);
@@ -250,13 +270,47 @@ impl Client {
             }
         }
         if status.success() {
-            Ok(())
+            return Ok(());
+        }
+        // pkexec: 126 = authorization dismissed/denied, 127 = not authorized
+        // (or the program could not be executed). It usually explains itself
+        // on stderr; only fill in when it said nothing. (Same handling as
+        // nawa mutations.)
+        if self.use_pkexec && stderr.trim().is_empty() && matches!(status.code(), Some(126 | 127)) {
+            return Err(FlatpakError::new(format!(
+                "authorization was dismissed or denied (pkexec exited with code {})",
+                status.code().unwrap_or_default()
+            )));
+        }
+        Err(error_from(&Captured {
+            status,
+            stdout: String::new(),
+            stderr,
+        }))
+    }
+
+    /// Program + argv for a mutation. Under pkexec the verb is argv1
+    /// after the binary (`exec.argv1`), so a polkit action could match
+    /// it later exactly like nawa's; no global flags precede it.
+    fn run_command(&self, action: FlatpakAction, ids: &[String]) -> (PathBuf, Vec<String>) {
+        let args = run_args(action, &self.remote, ids);
+        if self.use_pkexec {
+            let mut full = vec![self.pkexec_bin().to_string_lossy().into_owned()];
+            full.extend(args);
+            (PathBuf::from("pkexec"), full)
         } else {
-            Err(error_from(&Captured {
-                status,
-                stdout: String::new(),
-                stderr,
-            }))
+            (self.bin.clone(), args)
+        }
+    }
+
+    /// Binary path as pkexec should see it. Polkit matches
+    /// `exec.path=/usr/bin/flatpak`, so a bare `flatpak` becomes
+    /// `/usr/bin/flatpak`; any other path is passed as given.
+    fn pkexec_bin(&self) -> PathBuf {
+        if self.bin == *"flatpak" {
+            PathBuf::from("/usr/bin/flatpak")
+        } else {
+            self.bin.clone()
         }
     }
 
@@ -283,11 +337,22 @@ impl Client {
     }
 }
 
+/// Mutation argv: explicit `--system` so the target is always the
+/// system installation — under pkexec that is what keeps root's own
+/// user installation (`/root/.local/share/flatpak`) out of the picture
+/// — and `-y` because the GUI confirm dialog already asked.
 fn run_args(action: FlatpakAction, remote: &str, ids: &[String]) -> Vec<String> {
     let mut args: Vec<String> = match action {
-        FlatpakAction::Install => vec!["install".into(), "-y".into(), remote.into()],
-        FlatpakAction::Remove => vec!["uninstall".into(), "-y".into()],
-        FlatpakAction::Update => vec!["update".into(), "-y".into()],
+        FlatpakAction::Install => {
+            vec![
+                "install".into(),
+                "--system".into(),
+                "-y".into(),
+                remote.into(),
+            ]
+        }
+        FlatpakAction::Remove => vec!["uninstall".into(), "--system".into(), "-y".into()],
+        FlatpakAction::Update => vec!["update".into(), "--system".into(), "-y".into()],
     };
     args.extend(ids.iter().cloned());
     args
@@ -537,7 +602,13 @@ mod tests {
                 "flathub",
                 &["org.gnome.Calculator".to_string()]
             ),
-            ["install", "-y", "flathub", "org.gnome.Calculator"]
+            [
+                "install",
+                "--system",
+                "-y",
+                "flathub",
+                "org.gnome.Calculator"
+            ]
         );
         assert_eq!(
             run_args(
@@ -545,12 +616,93 @@ mod tests {
                 "flathub",
                 &["org.gnome.Calculator".to_string()]
             ),
-            ["uninstall", "-y", "org.gnome.Calculator"]
+            ["uninstall", "--system", "-y", "org.gnome.Calculator"]
         );
         assert_eq!(
             run_args(FlatpakAction::Update, "flathub", &[]),
-            ["update", "-y"]
+            ["update", "--system", "-y"]
         );
+    }
+
+    #[test]
+    fn run_command_goes_through_pkexec() {
+        // Mutations must not run unprivileged: with no tty flatpak's
+        // system helper cannot polkit-interact and refuses the deploy.
+        let client = Client {
+            bin: PathBuf::from("flatpak"),
+            remote: "flathub".to_string(),
+            use_pkexec: true,
+        };
+        let (program, args) = client.run_command(
+            FlatpakAction::Install,
+            &["org.gnome.Calculator".to_string()],
+        );
+        assert_eq!(program, PathBuf::from("pkexec"));
+        assert_eq!(
+            args,
+            vec![
+                "/usr/bin/flatpak",
+                "install",
+                "--system",
+                "-y",
+                "flathub",
+                "org.gnome.Calculator"
+            ]
+        );
+
+        let (program, args) = client.run_command(FlatpakAction::Update, &[]);
+        assert_eq!(program, PathBuf::from("pkexec"));
+        assert_eq!(args, vec!["/usr/bin/flatpak", "update", "--system", "-y"]);
+
+        let (_, args) =
+            client.run_command(FlatpakAction::Remove, &["org.gnome.Calculator".to_string()]);
+        assert_eq!(
+            args,
+            vec![
+                "/usr/bin/flatpak",
+                "uninstall",
+                "--system",
+                "-y",
+                "org.gnome.Calculator"
+            ]
+        );
+    }
+
+    #[test]
+    fn run_command_without_pkexec_uses_bin_as_given() {
+        // FASEELA_STORE_PKEXEC=0 (fake-flatpak dev flow): direct spawn.
+        let client = Client {
+            bin: PathBuf::from("/opt/store/tools/fake-flatpak"),
+            remote: "flathub".to_string(),
+            use_pkexec: false,
+        };
+        let (program, args) = client.run_command(
+            FlatpakAction::Install,
+            &["org.gnome.Calculator".to_string()],
+        );
+        assert_eq!(program, PathBuf::from("/opt/store/tools/fake-flatpak"));
+        assert_eq!(
+            args,
+            vec![
+                "install",
+                "--system",
+                "-y",
+                "flathub",
+                "org.gnome.Calculator"
+            ]
+        );
+
+        // A custom bin path is also passed to pkexec as given.
+        let client = Client {
+            bin: PathBuf::from("/opt/store/tools/fake-flatpak"),
+            remote: "flathub".to_string(),
+            use_pkexec: true,
+        };
+        let (program, args) =
+            client.run_command(FlatpakAction::Remove, &["org.gnome.Calculator".to_string()]);
+        assert_eq!(program, PathBuf::from("pkexec"));
+        assert_eq!(args[0], "/opt/store/tools/fake-flatpak");
+        assert_eq!(args[1], "uninstall");
     }
 
     #[test]
